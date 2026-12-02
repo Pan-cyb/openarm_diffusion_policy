@@ -1,5 +1,6 @@
 """Exercise the installed driver's actual send_position without constructing any CAN bus."""
 import json
+import io
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
@@ -18,6 +19,69 @@ from four_camera.hand_start import driver_config
 
 
 class GravityTests(unittest.TestCase):
+    def test_only_expired_post_end_target_is_discarded_at_dispatch(self):
+        for case in ("recover", "tracking", "other_epoch", "future", "feedback", "bus"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                t = Trial(folder, 1, production=True, paired_state=True)
+                t.epoch = 3
+                t.status("aligned")
+                a = t.owner = object.__new__(t.driver_type(openarm_driver.SingleArmDriver))
+                a.arm_side, a.openarm, a.trace = "left_arm", Bus(Mock()), io.StringIO()
+                a.num_mit_motors, a.gripper_posforce = 7, True
+                a.kps = a.kds = a.joint_offsets = np.zeros(8)
+                a.gripper_posforce_limits = [1., 1.]
+                a.gravity, a.safety_checker, a.set_latest_state = Mock(), Mock(), Mock()
+                a.gravity.torque.return_value = np.ones(7)
+                a.safety_checker.check.return_value.is_safe = True
+                a._safety_stop_reason, a._feedback = None, Mock()
+                q = [0.] * 8
+                a.last_command = np.ones(8)
+                a.last_command_time_s = t.stream_last = t.ramp.last = time.monotonic() - .3
+                initial = t.stream_last
+                a.last_command_dispatch_timestamp_ns = 123
+                now = time.time_ns()
+                meta = {"timestamp": now - 200_000_000, "start_epoch": 3, "fixed_post_end": True}
+                if case == "tracking":
+                    del meta["fixed_post_end"]
+                elif case == "other_epoch":
+                    meta["start_epoch"] = 2
+                elif case == "future":
+                    meta["timestamp"] = now + 1
+                event = {"type": "INPUT", "id": "move_position", "metadata": meta}
+                events = t.events([event, event])
+                self.addCleanup(events.close)
+                with patch("vr_gravity.time.time_ns", return_value=now):
+                    self.assertEqual(next(events)["id"], "request_state")
+                    t.pair_sample = {"stamp": now - (50_000_000 if case == "feedback" else 0), "q": q}
+                    a.openarm.wrapped.is_bus_healthy.return_value = case != "bus"
+                    self.assertIs(next(events), event)
+                    if case == "recover":
+                        self.assertFalse(a.send_position(q))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            a.send_position(q)
+                    self.assertEqual(t.fault.exists(), case != "recover")
+                    a.openarm.arm.wrapped.mit_control_all.assert_not_called()
+                    a.openarm.wrapped.get_gripper().set_position.assert_not_called()
+                    self.assertEqual(a.last_command_dispatch_timestamp_ns, 123)
+                    self.assertEqual(a.last_command_time_s, initial)
+                    np.testing.assert_array_equal(a.last_command, np.ones(8))
+                    self.assertEqual(t.stream_last, initial)
+                    self.assertEqual(a.trace.getvalue(), "")
+                    if case == "recover":
+                        self.assertEqual(t.ramp.last, initial)
+                        self.assertEqual(t.ramp.scale, 0.)
+                        meta["timestamp"] = now
+                        self.assertEqual(next(events)["id"], "request_state")
+                        self.assertFalse(t.post_end_target)
+                        t.pair_sample = {"stamp": now, "q": q}
+                        self.assertIs(next(events), event)
+                        self.assertTrue(a.send_position(q))
+                        a.openarm.arm.wrapped.mit_control_all.assert_called_once()
+                        a.openarm.wrapped.get_gripper().set_position.assert_called_once()
+                        self.assertEqual(json.loads(a.trace.getvalue())["scale"], 1.)
+                        self.assertGreater(t.stream_last, initial)
+
     def test_stream_timeout_requires_disabled_feedback_not_just_a_disable_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Trial(tmp, 1, production=True, paired_state=True)

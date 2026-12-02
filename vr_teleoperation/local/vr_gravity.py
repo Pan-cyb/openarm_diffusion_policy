@@ -66,6 +66,10 @@ class Proxy:
         return getattr(self.wrapped, name)
 
 
+class ExpiredVRTarget(RuntimeError):
+    """The source target expired before any arm or gripper write."""
+
+
 class ArmPackets(Proxy):
     """Only modify the torque field of the checked, already constructed arm command."""
     def mit_control_all(self, params):
@@ -75,8 +79,11 @@ class ArmPackets(Proxy):
             sample_ns, expected, effort = self.pending
             if not 0 <= time.time_ns() - sample_ns < 50_000_000:
                 raise RuntimeError("stale joint feedback at dispatch")
-            if not 0 <= time.time_ns() - expected < int(TIMEOUT*1e9):
-                raise RuntimeError("stale VR target at dispatch")
+            age = time.time_ns() - expected
+            if expected <= 0 or age < 0:
+                raise RuntimeError("invalid VR target timestamp at dispatch")
+            if age >= int(TIMEOUT*1e9):
+                raise ExpiredVRTarget(f"stale VR target at dispatch ({age / 1e6:.1f} ms)")
             for p, tau in zip(params, effort, strict=True):
                 p.tau = float(tau)
         return self.wrapped.mit_control_all(params)
@@ -109,6 +116,7 @@ class Trial:
         self.paired_state = paired_state
         self.stream_timeout = HAND_DELTA_STREAM_TIMEOUT if production and paired_state else TIMEOUT
         self.pair_phase, self.pair_sample = None, None
+        self.post_end_target = False
         self.stream_last = None
         self.retry_stop_pending = False
         self.retry_after_ns = 0
@@ -263,9 +271,14 @@ class Trial:
                         yield {**event, "id": "request_state"}
                         self.check_peer()
                         self.pair_phase = "target"
+                        meta = event["metadata"]
+                        self.post_end_target = (
+                            self.production and self.aligned and meta.get("fixed_post_end") is True
+                            and type(meta.get("start_epoch")) is int and meta["start_epoch"] == self.epoch)
                         yield event
                     finally:
                         self.pair_phase, self.pair_sample = None, None
+                        self.post_end_target = False
                     continue
             if (self.retry_after_ns and event["type"] == "INPUT" and event["id"] == "command"
                     and event["value"][0].as_py() == "start"):
@@ -389,8 +402,9 @@ class Trial:
                     def error():
                         return np.asarray(self._feedback()["q"])[:7] - target[:7]
                     from four_camera.hand_start import PROFILE
+                    from four_camera.fixed_start import PROFILE as FIXED_PROFILE
                     if (trial.production and
-                            self.config.get_start_config()["moves"][-1].get("name") == PROFILE):
+                            self.config.get_start_config()["moves"][-1].get("name") in (PROFILE, FIXED_PROFILE)):
                         try:
                             trial.check_home(side, error)
                         except HomeRetry as exc:
@@ -411,11 +425,13 @@ class Trial:
                 if (trial.fault.exists() or kwargs.get("can_interface") or not config.get_gripper_posforce()
                         or config.get_recv_ids() != list(range(0x11,0x19))):
                     raise RuntimeError("not a fresh pedestal trial/config")
-                deadline = time.monotonic() + 5.
-                while not (trial.directory / "recorder-ready").is_file():
+                usb = (trial.directory / "usb-leader-required").is_file()
+                deadline = time.monotonic() + (10. if usb else 5.)
+                while (not (trial.directory / "recorder-ready").is_file() or
+                       (usb and not (trial.directory / "usb-leader-ready").is_file())):
                     trial.check_peer()
                     if time.monotonic() >= deadline:
-                        trial.abort("Recorder 初始化未确认；不开运动驱动")
+                        trial.abort("Recorder 或要求的 USB 手柄未就绪；不开运动驱动")
                     time.sleep(.02)
                 probe, offsets = open_probe(side)
                 fresh(probe, offsets)  # Same owner; require new disabled replies before opening motion driver.
@@ -460,6 +476,7 @@ class Trial:
                         sample = self._feedback()
                     stamp = trial.stamp
                     now = time.monotonic()
+                    previous_ramp = trial.ramp.last, trial.ramp.scale
                     if trial.production and not trial.aligned:
                         # Homing/parking targets are generated locally, not by VR.
                         if stamp is None:
@@ -477,7 +494,16 @@ class Trial:
                     g = self.gravity.torque(sample["q"])
                     tau = np.clip(scale*g, -CAP, CAP)
                     self.openarm.arm.pending = sample["stamp"], stamp, tau
-                    if not super().send_position(position):
+                    try:
+                        sent = super().send_position(position)
+                    except ExpiredVRTarget as exc:
+                        if not trial.post_end_target:
+                            raise
+                        # No bus write occurred; keep the last real dispatch as the lease origin.
+                        trial.ramp.last, trial.ramp.scale = previous_ramp
+                        print(f"{self.arm_side}: dropped post-X target: {exc}", flush=True)
+                        return False
+                    if not sent:
                         raise RuntimeError("official driver rejected VR command")
                     if trial.aligned:
                         trial.stream_last = now

@@ -16,6 +16,14 @@ from shadow_inputs import PERIOD_NS, VIEWS
 WEIGHT_SHA = "3b2f300753ef66d3d80ac1794f87c2c7dee031721b80de0e7721f66188b6add6"
 
 
+def workbench_policy(release, device, warm=True):
+    from deployment_release import OFFICIAL_RUNS
+    if release.arch in OFFICIAL_RUNS:
+        from workbench_official import OfficialPolicy
+        return OfficialPolicy(release, device, warm)
+    return ShadowPolicy(release.checkpoint, device, warm, release=release)
+
+
 class ShadowPolicy:
     def __init__(self, checkpoint, device, use_graph=False, release=None):
         self.device = torch.device(device)

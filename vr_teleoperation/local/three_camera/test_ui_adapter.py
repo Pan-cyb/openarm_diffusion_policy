@@ -67,6 +67,10 @@ class UiTests(unittest.TestCase):
                 self.assertTrue(status["arm_fault"])
                 self.assertFalse(status["arms"])
             self.assertEqual(self.client.post("/arm/start").status_code, 409)
+            self.assertEqual(self.client.get("/capture/status").json()["blocked"], ui.ARM_FAULT_HINT)
+            (fault.parent/"usb-start-pose-unconfirmed").touch()
+            self.assertIn("USB 手柄", self.client.get("/hand-status").json()["capture"]["blocked"])
+            self.assertEqual(self.client.post("/arm/start").status_code, 409)
             self.assertEqual(self.raw.outputs, [])
 
     def acknowledge(self, status):
@@ -94,6 +98,63 @@ class UiTests(unittest.TestCase):
         self.assertEqual(ui.upstream.state.episode_number, 1)
         self.assertEqual(ui.control.phase, "idle")
         self.assertEqual(self.client.post("/capture/command", json=payload).status_code, 409)
+
+    def test_fixed_mode_requires_x_and_both_recorder_confirmations(self):
+        ui.control.fixed_start = True
+        self.ready()
+        self.assertEqual(self.client.post("/start").status_code,409)
+        self.assertEqual(self.client.post("/arm/start").status_code,409)
+        ui.start(hand_fixed=True)
+        self.acknowledge("started")
+        self.assertEqual(ui.control.phase, "starting")
+        self.assertEqual(self.client.post("/success").status_code,409)
+        ui.control.acknowledge("fixed_ready", {"episode_number":0})
+        self.assertEqual(ui.control.phase, "recording")
+
+    def test_fixed_proof_may_arrive_on_other_edge_first(self):
+        ui.control.fixed_start = True
+        self.ready()
+        ui.start(hand_fixed=True)
+        ui.control.acknowledge("fixed_ready", {"episode_number":0})
+        self.assertEqual(ui.control.phase, "starting")
+        self.acknowledge("started")
+        self.assertEqual(ui.control.phase, "recording")
+
+    def test_fixed_x_waits_for_late_arm_status_then_saves_once(self):
+        node = ui.GuardedNode(self.raw)
+        ui.control.fixed_start = True
+        self.ready()
+        ui.control.status["left"] = "started"
+        async def event(name, value, **metadata):
+            self.raw.event = {"type":"INPUT", "id":name, "metadata":metadata, "value":pa.array([value])}
+            node.next()
+            await asyncio.sleep(0)
+        async def run():
+            stamp = time.time_ns()
+            await event("hand_operator", "fixed_begin", timestamp=stamp, start_epoch=1)
+            self.assertEqual(ui.control.phase, "idle")
+            await event("arm_status_left", "aligned", timestamp=time.time_ns(), start_epoch=1)
+            self.assertEqual(ui.control.phase, "starting")
+            await event("hand_operator", "fixed_begin", timestamp=stamp, start_epoch=1)
+            await event("fixed_start_status", "fixed_ready", episode_number=0)
+            await event("recorder_status", "started", episode_number=0)
+            await event("hand_operator", "fixed_end", timestamp=time.time_ns(), start_epoch=1, episode_number=0)
+            self.assertEqual(ui.control.phase, "closing")
+            await event("recorder_status", "ended:success", episode_number=0)
+        asyncio.run(run())
+        self.assertEqual([v for n,v,_ in self.raw.outputs if n=="command"], ["start","success"])
+        self.assertEqual(ui.upstream.state.episode_number, 1)
+
+    def test_expired_fixed_end_closes_as_failure_instead_of_leaving_writer_open(self):
+        ui.control.fixed_start = True
+        self.ready()
+        ui.start(hand_fixed=True)
+        for value in ("started", "fixed_ready"):
+            ui.control.acknowledge(value, {"episode_number":0})
+        self.raw.event = {"type":"INPUT", "id":"hand_operator","value":pa.array(["fixed_end"]),
+                          "metadata":{"episode_number":0, "timestamp":time.time_ns()-1_000_000_000}}
+        ui.GuardedNode(self.raw).next()
+        self.assertEqual((ui.control.phase, ui.control.result), ("closing","fail"))
 
     def test_native_x_uses_same_recorder_gates_and_rejects_old_edges(self):
         def edge(age_ns=0):

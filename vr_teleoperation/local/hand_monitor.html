@@ -36,6 +36,13 @@ const modes={demo:'按键说明 · 无设备',model:'Quest 输入 · 仅模型',
 const hints={'waiting for first UDP packet':'等待 Transmitter 数据','active':'Y 已对齐，正在更新目标','tracking OK; tap Y to align':'双手追踪有效；轻按 Y 对齐','tracking OK; release Y first':'先松开 Y，再轻按对齐','input timeout':'输入过期，不显示旧位移','B: disarmed':'已按 B，未对齐','re-align with Y':'暂不输出目标；检查手柄追踪后重新对齐','pose jump: re-align':'手柄位姿跳变，需要重新对齐'};
 function render(data){
  const h=data?.hand,c=data?.capture; $('mode').textContent=modes[data?.mode]||'未连接';
+ if(c?.fixed_start){
+   $('key-x').querySelector('strong').textContent='对齐开录 / 结束并回宽起点';
+   $('key-y').querySelector('strong').textContent='固定起点模式无需 Y';
+   $('key-y').querySelector('span').textContent='无需单独对齐';
+   $('key-a').querySelector('strong').textContent='异常后按提示恢复';
+   document.querySelector('.hint').textContent='双臂 STARTED 后松开双扳机，分开双手按 X 开录。结束前放下物体、离开把手、确认回程净空，再按 X：停止跟随，录制截断后回宽起点。等待回位及保存；正常不用 A。B 是软件停臂，不是硬件急停。';
+ }
  $('state').dataset.active=String(!!h?.active);
  $('state').textContent=!data?'电脑页面连接中断，状态未知':data.mode==='demo'?'静态说明：不读取手柄，不播放动作。':!h?'未收到新状态，不显示旧数据':(hints[h.status]||h.status);
  if(data?.mode==='capture' && h?.link) $('state').textContent+=' ｜ '+h.link;

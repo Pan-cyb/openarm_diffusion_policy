@@ -12,6 +12,8 @@ import yaml
 from prepare import CAMS, prepare
 
 LOCAL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(LOCAL))
+from four_camera import fixed_start
 sys.path.insert(0, str(LOCAL / "four_camera"))
 from audit_real_dataset import inspect_episode
 from storage import check_storage
@@ -84,9 +86,12 @@ def run(source, base):
     check_storage(source, min_free_bytes=0)
     meta = yaml.safe_load((source/"metadata.yaml").read_text())
     c = meta["capture_contract"]
+    profile = c.get("start_profile")
+    fixed = profile in (fixed_start.PROFILE, fixed_start.LEGACY_PROFILE)
     if not (c["collection_mode"] == "real" and not c["synthetic_arms"] and not c["mock"]
-            and c["leader_mapping"] == "native-hand-delta-v1"
-            and c["start_profile"] == "wide-40mm-direct-v2"
+            and ((fixed and c["leader_mapping"] == fixed_start.MAPPING and
+                  c.get("fixed_task_start") == fixed_start.contract(profile)) or
+                 (c["leader_mapping"] == "native-hand-delta-v1" and c["start_profile"] == "wide-40mm-direct-v2"))
             and c["arm_gravity"]["profile"] == "pedestal-original-pd-first-frame-v2"
             and c["arm_gravity"]["max_percent"] == 100 and c["arm_gravity"]["ramp_seconds"] == 0):
         raise ValueError("Unexpected capture/control contract")
@@ -133,7 +138,17 @@ def run(source, base):
             dump(audit/f"ep{i}.json", report)
             if report["warnings"] or any(v["near_black_frames"] for v in report["cameras"].values()):
                 raise ValueError("frozen feedback or near-black frame; inspect per-episode report")
-            info["episodes"][i] = prepare(source, data, i)
+            if fixed:
+                proof_path = source/"fixed_start"/f"episode_{i}.json"
+                if not proof_path.is_file():
+                    raise ValueError("Missing recorder fixed start audit")
+                proof = json.loads(proof_path.read_text())
+                if proof.get("status") != "fixed_ready" or proof.get("episode_number") != i:
+                    raise ValueError("Recorder did not verify this episode's fixed start")
+            prepared = prepare(source, data, i)
+            if fixed:
+                verify_fixed_arrays(data/f"ep{i}.npz", proof, profile)
+            info["episodes"][i] = prepared
         except (AssertionError, ValueError, OSError) as exc:
             info["rejected"][i] = f"{type(exc).__name__}: {exc}"
         print("episode", i, info["episodes"].get(i, info["rejected"].get(i)), flush=True)
@@ -146,6 +161,17 @@ def run(source, base):
     info["split"] = {"train": [i for i in ids if i not in val], "validation": val}
     dump(data/"manifest.json", info)
     print("split", info["split"], "reference", select_reference(data, info), flush=True)
+
+
+def verify_fixed_arrays(path, proof, profile=fixed_start.PROFILE):
+    with np.load(path, allow_pickle=False) as z:
+        if proof.get("detail", {}).get("anchors_ns") != z["time_ns"][:2].tolist():
+            raise ValueError("Recorder and prepared first two anchor timestamps differ")
+        for key in ("obs", "action"):
+            for frame in (0,1):
+                for s,sl in (("left",slice(0,8)),("right",slice(8,16))):
+                    if not fixed_start.in_pose(s, z[key][frame,sl], profile):
+                        raise ValueError(f"{key}[{frame}] {s} differs from fixed capture reference")
 
 
 if __name__ == "__main__":

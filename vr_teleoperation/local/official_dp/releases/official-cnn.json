@@ -1,0 +1,8 @@
+{
+  "arch": "official-cnn",
+  "checkpoint_sha256": "6437536929c8ad14e0a8d7f0f1a94ded2feece34551ad3cf4acce032eb749814",
+  "manifest_sha256": "753628867fd81941dc96fd1b5df1c9c70d137190cec70735bb08617a048dd307",
+  "episode": 11,
+  "frame": 1,
+  "pose_sha256": "430f25e8bfae5477309955f2f67ec8ee2625461d4fdfdaef9ebb251420d1c6c5"
+}

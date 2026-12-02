@@ -1,10 +1,12 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pyarrow as pa
 
 from recorder_adapter import ARM_INPUTS, CAMERAS, OrderedInputs, bounded_writer, durable_dataset_writer
@@ -24,15 +26,182 @@ class Raw:
     def __init__(self, events):
         self.events = iter(events)
         self.status = []
+        self.outputs = []
 
     def next(self, timeout):
         return next(self.events, {"type": "STOP"})
 
     def send_output(self, name, value, metadata):
+        self.outputs.append((name, value[0].as_py(), metadata))
         self.status.append((value[0].as_py(), metadata))
 
 
 class RecorderBarrierTests(unittest.TestCase):
+    TARGETS = {
+        "left_arm": [-.1, .2, -.3, 1.5, -.2, .1, -.1, .4],
+        "right_arm": [.1, .2, .3, 1.5, .2, .1, .1, -.4],
+    }
+
+    @staticmethod
+    def arm(name, stamp, qpos):
+        value = pa.array(
+            [{"qpos": np.asarray(qpos, dtype=np.float32)}],
+            type=pa.struct({"qpos": pa.list_(pa.float32())}),
+        )
+        metadata = {"timestamp": stamp}
+        if name.endswith("_observation"):
+            metadata["observation_timestamp"] = stamp
+        return {"type": "INPUT", "id": name, "value": value, "metadata": metadata}
+
+    def fixed_patches(self, directory):
+        def in_pose(side, qpos):
+            return np.allclose(qpos, self.TARGETS[side + "_arm"], atol=.01, rtol=0)
+        return (
+            patch.dict(os.environ, {
+                "CAPTURE_FIXED_TASK_START": "1",
+                "CAPTURE_FIXED_START_AUDIT_DIRECTORY": str(directory),
+            }),
+            patch("recorder_adapter.load_fixed_start_contract",
+                  return_value=(self.TARGETS, in_pose)),
+        )
+
+    def fixed_prefix(self):
+        events = [command("start", {
+            "episode_number": 7, "episode_start_timestamp_ns": 100,
+        })]
+        for stamp in (100, 100_000_100):
+            events.extend(image(name) | {"metadata": {
+                "capture_episode_id": 7, "timestamp": stamp,
+            }} for name in CAMERAS)
+            for name in ARM_INPUTS:
+                side = name.split("_")[1]
+                qpos = list(self.TARGETS[side + "_arm"])
+                events.append(self.arm(name, stamp, qpos))
+        return events
+
+    def test_legacy_start_has_no_fixed_status_or_audit(self):
+        raw = Raw([command("start"), {"type": "STOP"}])
+        with patch.dict(os.environ, {}, clear=True):
+            list(OrderedInputs(raw))
+        self.assertFalse(any(name == "fixed_start_status" for name, _, _ in raw.outputs))
+
+    def test_fixed_ready_uses_two_real_style_past_only_training_anchors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            patches = self.fixed_patches(temporary)
+            with patches[0], patches[1]:
+                raw = Raw([*self.fixed_prefix(), {"type": "STOP"}])
+                list(OrderedInputs(raw))
+            statuses = [(value, metadata) for name, value, metadata in raw.outputs
+                        if name == "fixed_start_status"]
+            self.assertEqual([value for value, _ in statuses],
+                             ["fixed_checking", "fixed_ready"])
+            self.assertTrue(all(metadata["episode_number"] == 7
+                                for _, metadata in statuses))
+            audit = json.loads((Path(temporary) / "episode_7.json").read_text())
+            self.assertEqual(audit["status"], "fixed_ready")
+            self.assertEqual(audit["detail"]["anchors_ns"], [100, 100_000_100])
+
+    def test_incorrect_full_open_joint_fails_and_never_becomes_ready(self):
+        wrong = ("arm_left_observation", 100_000_100)
+        events = [command("start", {
+            "episode_number": 3, "episode_start_timestamp_ns": 100,
+        })]
+        for stamp in (100, 100_000_100):
+            events.extend(image(name) | {"metadata": {
+                "capture_episode_id": 3, "timestamp": stamp,
+            }} for name in CAMERAS)
+            for name in ARM_INPUTS:
+                side = name.split("_")[1]
+                qpos = list(self.TARGETS[side + "_arm"])
+                if (name, stamp) == wrong:
+                    qpos[-1] = 0.
+                events.append(self.arm(name, stamp, qpos))
+        with tempfile.TemporaryDirectory() as temporary:
+            patches = self.fixed_patches(temporary)
+            with patches[0], patches[1]:
+                raw = Raw([*events, {"type": "STOP"}])
+                list(OrderedInputs(raw))
+            statuses = [(value, metadata) for name, value, metadata in raw.outputs
+                        if name == "fixed_start_status"]
+            self.assertEqual([value for value, _ in statuses],
+                             ["fixed_checking", "fixed_failed"])
+            self.assertIn("outside the fixed-start pose", statuses[-1][1]["reason"])
+            self.assertNotIn("fixed_ready", [value for value, _ in statuses])
+
+    def test_ready_audit_failure_emits_failed_not_ready(self):
+        import recorder_adapter
+        real_write = recorder_adapter.atomic_write_bytes
+
+        def fail_ready(path, payload, **kwargs):
+            if json.loads(payload)["status"] == "fixed_ready":
+                raise OSError("audit disk failure")
+            return real_write(path, payload, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            patches = self.fixed_patches(temporary)
+            with patches[0], patches[1], \
+                    patch("recorder_adapter.atomic_write_bytes", side_effect=fail_ready):
+                raw = Raw([*self.fixed_prefix(), {"type": "STOP"}])
+                list(OrderedInputs(raw))
+            statuses = [(value, metadata) for name, value, metadata in raw.outputs
+                        if name == "fixed_start_status"]
+            self.assertEqual([value for value, _ in statuses],
+                             ["fixed_checking", "fixed_failed"])
+            self.assertIn("audit persistence failed", statuses[-1][1]["reason"])
+
+    def test_missing_feedback_times_out_while_another_stream_continues(self):
+        clock = [0.]
+
+        class TimedRaw(Raw):
+            def next(inner_self, timeout):
+                event = super(TimedRaw, inner_self).next(timeout)
+                if event.get("id") == "arm_left_action":
+                    clock[0] = 3.
+                return event
+
+        events = [
+            command("start", {"episode_number": 4, "episode_start_timestamp_ns": 100}),
+            self.arm("arm_left_action", 100, self.TARGETS["left_arm"]),
+            self.arm("arm_left_action", 200, self.TARGETS["left_arm"]),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            patches = self.fixed_patches(temporary)
+            with patches[0], patches[1], \
+                    patch("recorder_adapter.time.monotonic", side_effect=lambda: clock[0]):
+                raw = TimedRaw(events)
+                list(OrderedInputs(raw, timeout=2))
+            failed = [(value, metadata) for name, value, metadata in raw.outputs
+                      if name == "fixed_start_status" and value == "fixed_failed"]
+            self.assertEqual(len(failed), 1)
+            self.assertEqual(failed[0][1]["episode_number"], 4)
+            self.assertEqual(failed[0][1]["reason"], "fixed-start proof timeout")
+
+    def test_premature_success_is_failed_after_existing_count_barrier(self):
+        events = [
+            command("start", {"episode_number": 5, "episode_start_timestamp_ns": 100}),
+            command("success", {
+                "camera_expected_counts": json.dumps(dict.fromkeys(CAMERAS, 0)),
+                "arm_expected_counts": json.dumps(dict.fromkeys(ARM_INPUTS, 0)),
+                "episode_end_timestamp_ns": 200,
+            }),
+            command("quit"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            patches = self.fixed_patches(temporary)
+            with patches[0], patches[1]:
+                raw = Raw(events)
+                output = list(OrderedInputs(raw))
+            commands = [event["value"][0].as_py() for event in output
+                        if event["id"] == "command"]
+            self.assertEqual(commands, ["start", "fail", "quit"])
+            self.assertIn(
+                ("recording_status", "ended:fail"),
+                [(name, value) for name, value, _ in raw.outputs],
+            )
+            failed = [(value, metadata) for name, value, metadata in raw.outputs
+                      if name == "fixed_start_status" and value == "fixed_failed"]
+            self.assertEqual(failed[0][1]["reason"], "success requested before fixed_ready")
+
     def test_queued_tick_in_real_leader_is_readable_by_upstream_recorder(self):
         from dora_openarm_dataset_recorder.main import _collect_dynamic_metadata
         nodes = [{"id": "leader", "inputs": {"tick": {"source": "clock/tick", "queue_size": 1}}},

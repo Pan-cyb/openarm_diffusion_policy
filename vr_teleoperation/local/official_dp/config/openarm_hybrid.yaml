@@ -1,0 +1,38 @@
+defaults:
+  - train_diffusion_unet_real_hybrid_workspace
+  - override task: openarm_cohort
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:OPENARM_OFFICIAL_CONFIG}
+  job:
+    chdir: false
+  run:
+    dir: ${oc.env:OPENARM_OFFICIAL_OUT}
+
+policy:
+  crop_shape: [48, 86]
+
+dataloader:
+  batch_size: 8
+  num_workers: 0
+  persistent_workers: false
+val_dataloader:
+  batch_size: 8
+  num_workers: 0
+  persistent_workers: false
+
+training:
+  resume: false
+  num_epochs: 27
+  checkpoint_every: 13
+  val_every: 2
+  sample_every: 13
+  tqdm_interval_sec: 60
+
+logging:
+  mode: disabled
+checkpoint:
+  topk:
+    k: 0

@@ -18,6 +18,23 @@ adb="/home/pan/.local/opt/android-platform-tools-20261107/platform-tools/adb"
 prepare="$script_dir/prepare_webxr_real_pedestal.sh"
 adb_reverse="$script_dir/webxr_adb_reverse_watch.sh"
 capture_cli="${OPENARM_CAPTURE_CLI:-}"
+leader="${OPENARM_LEADER:-webxr}"
+hand_transport="${OPENARM_HAND_TRANSPORT:-}"
+
+if [[ "$leader" == "hand-delta" ]]; then
+  case "$hand_transport" in
+    usb|wifi) ;;
+    *)
+      printf 'Hand-delta requires OPENARM_HAND_TRANSPORT=usb or wifi from the staged launcher.\n' >&2
+      exit 1
+      ;;
+  esac
+elif [[ -n "$hand_transport" ]]; then
+  printf 'OPENARM_HAND_TRANSPORT only applies to hand-delta.\n' >&2
+  exit 1
+else
+  hand_transport=wifi
+fi
 
 if [[ -n "$capture_cli" ]]; then
   if [[ "$capture_cli" != "$script_dir/four_camera/dora_capture_cli.py" ]]; then
@@ -42,11 +59,16 @@ do
     exit 1
   fi
 done
+if [[ "$leader" == "hand-delta" && "$hand_transport" == "usb" \
+      && ! -e "$script_dir/hand_usb_source.py" ]]; then
+  printf 'Missing required file: %s\n' "$script_dir/hand_usb_source.py" >&2
+  exit 1
+fi
 
 mkdir -p -m 700 "$HOME/.cache/openarm-dp-field"
 exec 8>"$HOME/.cache/openarm-dp-field/verify.lock"
 flock -n 8 || { echo '回放、DP 或其他实机所有者已占用；不重配 CAN。' >&2; exit 1; }
-if [[ "${OPENARM_LEADER:-webxr}" == "hand-delta" ]]; then
+if [[ "$leader" == "hand-delta" && "$hand_transport" == "wifi" ]]; then
   if ss -Hlun 'sport = :5006' | grep -q .; then
     echo 'UDP 5006 已被占用；请先退出 neck_sim.py 或旧接收器。未启动机器人数据流。' >&2
     exit 1
@@ -69,8 +91,10 @@ fi
 if [[ -n "$capture_cli" ]]; then
   "$upstream/.venv/bin/python" "$script_dir/four_camera/quest_wear.py" "$adb"
 fi
-pkexec "$prepare"
-if [[ "${OPENARM_LEADER:-webxr}" == "hand-delta" ]]; then
+pkexec "$prepare" "$hand_transport"
+if [[ "$leader" == "hand-delta" && "$hand_transport" == "usb" ]]; then
+  printf 'Quest: OpenArm Pose Transmitter -> 127.0.0.1:5006 over USB, no hotspot configuration.\n'
+elif [[ "$leader" == "hand-delta" ]]; then
   printf 'Quest: OpenArm Pose Transmitter -> 10.42.0.1:5006 (hand-delta), no WebXR.\n'
 else
   "$adb_reverse" --once

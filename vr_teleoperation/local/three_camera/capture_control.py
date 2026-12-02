@@ -4,7 +4,7 @@ import time
 
 
 class CaptureControl:
-    def __init__(self, send, freshness=1.0, clock=time.time_ns, camera_inputs=None):
+    def __init__(self, send, freshness=1.0, clock=time.time_ns, camera_inputs=None, fixed_start=False):
         self.send = send
         self.clock = clock
         self.freshness_ns = int(freshness * 1e9)
@@ -13,6 +13,8 @@ class CaptureControl:
         self.started_ns = None
         self.result = None
         self.reason = "Not recording"
+        self.fixed_start = fixed_start
+        self.fixed_proof = self.writer_started = False
         self.status = {}
         self.status_stamp = {}
         self.epoch = {}
@@ -88,6 +90,7 @@ class CaptureControl:
         self.episode = episode
         self.started_ns = self.clock()
         self.phase, self.result, self.reason = "starting", None, "Waiting for Recorder"
+        self.fixed_proof = self.writer_started = False
         self.send("start", {
             "episode_number": episode, "task_index": task,
             "episode_start_timestamp_ns": self.started_ns,
@@ -115,8 +118,19 @@ class CaptureControl:
     def acknowledge(self, status, metadata):
         if metadata.get("episode_number") != self.episode:
             raise ValueError("Recorder acknowledged a different episode")
-        if status == "started" and self.phase == "starting":
-            self.phase, self.reason = "recording", "Recording"
+        if status in ("started", "fixed_ready") and self.phase == "starting":
+            if status == "started":
+                self.writer_started = True
+            elif self.fixed_start:
+                self.fixed_proof = True
+            else:
+                raise ValueError("Unexpected fixed-start proof")
+            if self.writer_started and (not self.fixed_start or self.fixed_proof):
+                self.phase, self.reason = "recording", "Recording"
+            else:
+                self.reason = "固定起点前两帧核对中；保持松开扳机，暂不做任务"
+        elif status == "sealed:success" and self.fixed_start and self.phase == "closing":
+            self.reason = "录制已截断；等待落盘，不可开始下一条"
         elif status == "started" and self.phase == "closing":
             pass
         elif status.startswith("ended:") and self.phase in ("starting", "recording", "closing"):

@@ -25,6 +25,7 @@ from dp_pilot.gravity_profile import DEFAULT_PERCENT, description as gravity_des
 
 import service
 import hand_start
+from four_camera import fixed_start
 from bridge import Client
 from durable_io import atomic_write_bytes, mkdir_durable
 from image_orientation import lossless_backend_info
@@ -73,7 +74,16 @@ def capture_dora_command(*arguments):
 
 
 def make_graph(socket_path, metadata_path, directory, name, real_robot=False,
-               diagnostic_arm_rows=30, filesystem_sync=False, leader="webxr"):
+               diagnostic_arm_rows=30, filesystem_sync=False, leader="webxr",
+               hand_transport=None, fixed_task_start=False):
+    if fixed_task_start and (not real_robot or leader != "hand-delta"):
+        raise ValueError("Fixed start requires the real native hand graph")
+    if leader == "hand-delta" and hand_transport not in ("usb", "wifi"):
+        raise ValueError("Native hand graph requires explicit usb or wifi transport")
+    if hand_transport == "usb" and not fixed_task_start:
+        raise ValueError("USB capture requires fixed task start")
+    if leader != "hand-delta" and hand_transport is not None:
+        raise ValueError("Hand transport only applies to the native hand graph")
     if real_robot:
         graph = yaml.safe_load((LOCAL / "dataflow_webxr_real_three_camera.yaml").read_text())
         for node in graph["nodes"]:
@@ -164,8 +174,12 @@ def make_graph(socket_path, metadata_path, directory, name, real_robot=False,
             raise ValueError("native leader only applies to the staged real graph")
         nodes = {n["id"]: n for n in graph["nodes"]}
         nodes["leader"].clear()
+        import shlex
+        transport_args = (" --usb --usb-runtime-dir " + shlex.quote(str(metadata_path.parent))
+                          if hand_transport == "usb" else "")
         nodes["leader"].update(id="leader", path=str(PYTHON),
-                               args=f"{LOCAL / 'hand_delta_leader.py'} --start-profile {hand_start.PROFILE}",
+                               args=(f"{LOCAL / 'hand_delta_leader.py'}"
+                                     f" --start-profile {hand_start.PROFILE}{transport_args}"),
                                inputs={"tick": {"source": "quittable-tick-leader/tick", "queue_size": 1},
                                        "arm_state": "arm-command-mux/arm_command",
                                        **{f"status_{s}": f"robot/status_{s}" for s in ("left", "right")}},
@@ -184,10 +198,27 @@ def make_graph(socket_path, metadata_path, directory, name, real_robot=False,
             source = f"leader/position_{side}"
             nodes["robot"]["inputs"]["position_" + side] = source
             nodes["recorder"]["inputs"][f"arm_{side}_action"]["source"] = source
+        if fixed_task_start:
+            node = nodes["leader"]
+            node["args"] += " --fixed-task-start"
+            ack = {"queue_size": 32, "queue_policy": "backpressure"}
+            node["inputs"].update(
+                recording_status=dict(source="recorder/recording_status", **ack),
+                fixed_start_status=dict(source="recorder/fixed_start_status", **ack),
+                fixed_ui_status=dict(source="ui/fixed_ui_status", **ack))
+            for side in ("left","right"):
+                node["inputs"]["obs_"+side] = dict(source=f"robot/state_{side}", queue_size=1)
+                node["inputs"]["status_"+side] = dict(source=f"robot/status_{side}", **ack)
+            nodes["ui"]["inputs"]["fixed_start_status"] = dict(source="recorder/fixed_start_status", **ack)
+            nodes["ui"]["outputs"].append("fixed_ui_status")
+            nodes["recorder"]["outputs"].append("fixed_start_status")
+            for key in ("ui","recorder"):
+                nodes[key]["env"]["CAPTURE_FIXED_TASK_START"] = "1"
     return graph
 
 
-def make_metadata(config, mode, operator, location, storage_uuid, diagnostic_arm_rows=30):
+def make_metadata(config, mode, operator, location, storage_uuid, diagnostic_arm_rows=30,
+                  hand_transport=None):
     metadata = yaml.safe_load((THREE / "metadata_drawer.yaml").read_text())
     metadata.update(operator=operator, location=location)
     metadata["equipment"]["perceptions"]["cameras"] = {
@@ -216,6 +247,10 @@ def make_metadata(config, mode, operator, location, storage_uuid, diagnostic_arm
         metadata["tasks"][0]["prompt"] = (
             "DIAGNOSTIC ONLY, SYNTHETIC ARMS, NOT A DEMONSTRATION: "
             + metadata["tasks"][0]["prompt"])
+    if hand_transport is not None:
+        if mode != "real" or hand_transport not in ("usb", "wifi"):
+            raise ValueError("Hand transport provenance requires real usb or wifi capture")
+        metadata["capture_contract"]["hand_transport"] = hand_transport
     return metadata
 
 
@@ -259,14 +294,18 @@ def check_current_collection_images(socket_path):
         client.close()
 
 
-def confirm_robot_start(leader="webxr"):
+def confirm_robot_start(leader="webxr", fixed_task_start=False):
     if not sys.stdin.isatty():
         raise RuntimeError("Robot startup requires typing START in a local terminal")
-    if leader == "hand-delta":
+    if fixed_task_start:
+        print("固定采集起点：从当前姿态用 4 秒直接移向宽 start（相对厂商起点左右各外移 4 cm），夹爪全开。请确认路径净空、无负载。")
+    elif leader == "hand-delta":
         print("手柄位移启动姿态：从当前反馈姿态用 4 秒直接移向宽起点，不经旧窄位。请确认整段路径净空。")
     print(f"Leader: {leader}. Four-camera collection: global, chest, wrist_left, wrist_right.\n"
           "START authorizes CAN/network preparation and enabling both arms; motion may occur.\n"
-          "It does NOT start recording. Align both arms, then press X to record.", flush=True)
+          "It does NOT start recording.", flush=True)
+    if fixed_task_start:
+        print("双臂 STARTED 后松开扳机，双手分开，按一次 X 自动对齐；待面板确认固定首帧后做任务。")
     if input("Type START to prepare and start the robot collection session: ") != "START":
         raise RuntimeError("Cancelled before robot preparation")
     return {"OPENARM_CAPTURE_START_CONFIRMED": "1"}
@@ -306,17 +345,31 @@ def preflight_hand_delta_usb():
         subprocess.run(["bash", str(LOCAL / "setup_quest_usb.sh")], check=True)
 
 
-def write_robot_module(run_dir, leader, trial_percent):
+def write_robot_module(run_dir, leader, trial_percent, fixed_task_start=False):
     filename = "robot_real_pedestal.yaml"
     production = trial_percent is None
     raw = gravity_module((LOCAL / filename).read_bytes(),
                          DEFAULT_PERCENT if production else trial_percent, run_dir,
                          production=production, paired_state=production and leader == "hand-delta")
     if leader == "hand-delta":
-        config_path = run_dir / f"{hand_start.PROFILE}.yaml"
+        profile = fixed_start if fixed_task_start else hand_start
+        config_path = run_dir / f"{profile.PROFILE}.yaml"
         atomic_write_bytes(config_path, yaml.safe_dump(
-            hand_start.driver_config(), sort_keys=False).encode())
+            profile.driver_config(), sort_keys=False).encode())
         raw = hand_start.use_driver_config(raw, config_path)
+        if fixed_task_start:
+            import shlex
+            module = yaml.safe_load(raw)
+            for arm in module["nodes"]:
+                if arm["id"] not in ("left","right"):
+                    continue
+                args = shlex.split(arm["args"])
+                i = args.index("--align-trigger")
+                if args[i+1] != "gripper" or "--no-align" in args:
+                    raise ValueError("unexpected fixed-start alignment configuration")
+                del args[i:i+2]  # X now authorizes alignment, never close the gripper as a trigger.
+                arm["args"] = shlex.join(args + ["--align"])
+            raw = yaml.safe_dump(module, sort_keys=False).encode()
     atomic_write_bytes(run_dir / filename, raw)
 
 
@@ -324,6 +377,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("mock", "camera-diagnostic", "real"), default="mock")
     parser.add_argument("--leader", choices=("webxr", "hand-delta"), default="webxr")
+    parser.add_argument("--hand-transport", choices=("usb", "wifi"),
+                        help="required source transport for the real hand-delta leader")
+    parser.add_argument("--fixed-task-start", action="store_true")
     parser.add_argument("--gravity-trial", type=int, choices=(0,25,50,100),
                         help="VR diagnostic only: maximum percent of model gravity, original pedestal PD")
     parser.add_argument("--allow-cameras", action="store_true")
@@ -341,8 +397,16 @@ def main():
     args = parser.parse_args()
     mock = args.mode == "mock"
     real_robot = args.mode == "real"
+    if args.fixed_task_start and (not real_robot or args.leader != "hand-delta" or args.gravity_trial is not None):
+        parser.error("--fixed-task-start requires production real hand-delta capture")
     if args.leader == "hand-delta" and not real_robot:
         parser.error("--leader hand-delta requires staged real mode; use neck_sim.py for model-only")
+    if args.leader == "hand-delta" and args.hand_transport is None:
+        parser.error("--leader hand-delta requires --hand-transport usb or wifi")
+    if args.leader != "hand-delta" and args.hand_transport is not None:
+        parser.error("--hand-transport only applies to --leader hand-delta")
+    if args.hand_transport == "usb" and not args.fixed_task_start:
+        parser.error("USB capture requires --fixed-task-start")
     if args.gravity_trial is not None and not real_robot:
         parser.error("--gravity-trial requires the real VR diagnostic path")
     if not mock and not args.allow_cameras:
@@ -385,7 +449,8 @@ def main():
         raise FileExistsError("Run provenance already exists")
     mkdir_durable(run_dir)
     metadata = make_metadata(config, args.mode, args.operator, args.location,
-                             storage.filesystem_uuid, args.diagnostic_frames)
+                             storage.filesystem_uuid, args.diagnostic_frames,
+                             args.hand_transport)
     metadata["capture_contract"]["operator_image_quality_confirmed"] = bool(args.confirm_image_quality)
     if args.gravity_trial is not None:
         metadata["capture_contract"]["gravity_trial_max_percent"] = args.gravity_trial
@@ -404,6 +469,9 @@ def main():
             "native-hand-delta-v1" if args.leader == "hand-delta" else "webxr-head-relative")
         if args.leader == "hand-delta":
             metadata["capture_contract"]["start_profile"] = hand_start.PROFILE
+        if args.fixed_task_start:
+            metadata["capture_contract"].update(start_profile=fixed_start.PROFILE,
+                leader_mapping=fixed_start.MAPPING, fixed_task_start=fixed_start.contract())
     metadata["capture_contract"]["data_sync_strategy"] = "files" if mock else "verified-expansion-syncfs"
     metadata["capture_contract"]["capture_sdk_build"] = sdk
     metadata["capture_contract"]["configured_camera_transport"] = "dora_1_1_capture_backpressure_only"
@@ -418,12 +486,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="openarm-four-camera-") as runtime:
         socket_path = Path(runtime) / "camera.sock"
         graph = make_graph(socket_path, metadata_path, directory, name,
-                           real_robot, args.diagnostic_frames, filesystem_sync=not mock, leader=args.leader)
+                           real_robot, args.diagnostic_frames, filesystem_sync=not mock, leader=args.leader,
+                           hand_transport=args.hand_transport,
+                           fixed_task_start=args.fixed_task_start)
         if real_robot:
+            if args.hand_transport == "usb":
+                (run_dir / "usb-leader-required").touch(exist_ok=False)
             for node in graph["nodes"]:
                 if "module" in node:
                     if node["module"] == "robot_real_pedestal.yaml":
-                        write_robot_module(run_dir, args.leader, args.gravity_trial)
+                        write_robot_module(run_dir, args.leader, args.gravity_trial, args.fixed_task_start)
                     else:
                         atomic_write_bytes(run_dir / node["module"], (LOCAL / node["module"]).read_bytes())
         graph_path = run_dir / "dataflow.yaml"
@@ -442,7 +514,7 @@ def main():
                 if real_robot:
                     require_collection_images(ready)
                     check_storage(directory)
-                    start_confirmation = confirm_robot_start(args.leader)
+                    start_confirmation = confirm_robot_start(args.leader, args.fixed_task_start)
                     # The operator may have waited at the prompt; recheck live input.
                     ready = check_current_collection_images(socket_path)
                     metadata["capture_contract"].update(
@@ -454,6 +526,7 @@ def main():
                         metadata_path, yaml.safe_dump(
                             metadata, allow_unicode=True, sort_keys=False).encode(), replace=True)
                     env.update(OPENARM_REAL_DATAFLOW=str(graph_path), OPENARM_LEADER=args.leader,
+                               OPENARM_HAND_TRANSPORT=args.hand_transport or "",
                                OPENARM_CAPTURE_CLI=str(HERE / "dora_capture_cli.py"),
                                CAPTURE_CONTROL_URL="http://127.0.0.1:8000")
                     env.update(start_confirmation)
@@ -477,6 +550,14 @@ def main():
                     raise RuntimeError("Service shutdown failed; camera restoration must be checked")
                 if service_result:
                     result = service_result
+    if args.fixed_task_start and (directory / name).is_dir():
+        from dp_pilot.collection_folders import INBOX, ROOT, link
+        inbox = ROOT / INBOX
+        if directory.resolve() == ROOT / "raw" and inbox.is_dir() and not inbox.is_symlink():
+            try:
+                link(inbox / name, directory / name)
+            except OSError as exc:
+                print(f"未分类索引未更新，raw 数据未移动：{exc}", file=sys.stderr)
     print(f"Dataset: {directory / name}; provenance: {run_dir}", flush=True)
     return result
 

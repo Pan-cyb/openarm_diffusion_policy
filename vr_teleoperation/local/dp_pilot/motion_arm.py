@@ -3,6 +3,7 @@ import argparse
 from collections import deque
 import hashlib
 import json
+import select
 import socket
 import signal
 import time
@@ -10,15 +11,22 @@ import time
 import numpy as np
 
 from live_arm_probe import await_enable, before_refresh, fresh, open_probe
-from task_reference import DEMO, DEMO_ID, DEMO_FRAME, RELEASE
+from task_reference import ACTION_ACCEPT_AGE_NS, ACTION_REPLACEMENT_WAIT_NS, CAPTURE_WIDE_HOME, DEC02_27, DEMO, DEMO_ID, DEMO_FRAME, HOME_LABEL, RELEASE
 from gravity_profile import DEFAULT_PERCENT
 
 LEASE = .50
-TRIAL_SECONDS = 45
+TRIAL_SECONDS = 60 if DEC02_27 else 45
 JOINT_RATE = .30
 GRIP_RATE = .50
 POLICY_RESPONSE_S = .18
 LEFT_J5_PREDICTION_BOUND = .50
+
+
+def prediction_bounds(arch, side):
+    bounds = np.array([.65 if arch == "official-cnn" else .35]*7 + [1.05])
+    if arch != "official-cnn" and side == "left":
+        bounds[4] = LEFT_J5_PREDICTION_BOUND
+    return bounds
 
 
 def task_start_pose(side, limits):
@@ -34,6 +42,12 @@ def task_start_pose(side, limits):
 
 def pose_error(q, pose):
     return f"目标={pose.round(3).tolist()} 实测={q.round(3).tolist()} 偏差(实测-目标, rad)={(q-pose).round(3).tolist()}"
+
+
+def check_tracking(last, q):
+    error = np.abs(last-q)
+    if not np.isfinite(error).all() or np.any(error > [.15]*7+[.55]):
+        raise RuntimeError("跟踪偏差过大：" + pose_error(q,last))
 
 
 def check_pose_hold(now, since, q, pose):
@@ -64,10 +78,10 @@ class ArrivalWindow:
             raise RuntimeError("到位超时或超差轴未持续趋近：" + pose_error(q,pose))
 
 
-def accept_target(value, q, limits, stamp, now, *, side=None):
+def accept_target(value, q, limits, stamp, now, *, side=None, arch=None):
     x = np.asarray(value, dtype=float)
     q = np.asarray(q, dtype=float)
-    if type(stamp) != int or not 0 <= now-stamp < 100_000_000:
+    if type(stamp) != int or not 0 <= now-stamp < ACTION_ACCEPT_AGE_NS:
         raise ValueError(f"expired action: age_ms={(now-stamp)/1e6:.1f}" if type(stamp) is int
                          else "invalid action timestamp")
     if x.shape != (8,) or q.shape != (8,) or not np.isfinite([x,q]).all():
@@ -75,13 +89,12 @@ def accept_target(value, q, limits, stamp, now, *, side=None):
     for i in np.flatnonzero((x < limits[:,0]) | (x > limits[:,1])):
         raise ValueError(f"outside official joint limits: J{i+1} 目标={x[i]:.4f} rad，"
                          f"限位={limits[i].tolist()}")
-    bound = np.array([.35]*7+[1.05])
-    if side == "left":
-        bound[4] = LEFT_J5_PREDICTION_BOUND
-    for i in np.flatnonzero(np.abs(x-q) > bound):
+    upper = prediction_bounds(arch, side)
+    lower = -upper
+    for i in np.flatnonzero(((x-q) < lower) | ((x-q) > upper)):
         raise ValueError(f"predicted first target too far from feedback: J{i+1} "
                          f"目标={x[i]:.4f} 实测={q[i]:.4f} 差={x[i]-q[i]:.4f} "
-                         f"允许绝对差={bound[i]:.2f} rad")
+                         f"允许偏差=[{lower[i]:.2f}, {upper[i]:+.2f}] rad")
     return x
 
 
@@ -102,6 +115,38 @@ class Control:
         self.pending = None
         self.last_anchor = 0
         self.peer_enabled = False
+        self.wait_credit_s = 0.
+
+    def wait_for_replacement(self, anchor, grace_ns, *, wall=time.time_ns, clock=time.monotonic_ns,
+                             wait=select.select):
+        """No dispatch in this gap. Neither heartbeats nor stale targets renew the deadline."""
+        expires = anchor + 200_000_000 + grace_ns
+        mono_end = clock() + grace_ns
+        while True:
+            self.check()
+            now = wall()
+            remaining = min(expires - now, mono_end - clock())
+            if grace_ns <= 0 or now < anchor + 200_000_000 or remaining <= 0:
+                raise RuntimeError("执行中预测已过期，未及时收到替换目标")
+            if self.pending is not None:
+                return
+            wait([self.sock], [], [], remaining/1e9)
+
+    def wait_policy_tick(self, *, clock=time.monotonic, wait=select.select):
+        """Advance the next poll for a target, borrowing at most half an idle interval."""
+        due = clock() + .014 + self.wait_credit_s
+        self.wait_credit_s = 0.
+        while True:
+            now = clock()
+            # A heartbeat must not trigger extra bus cycles. If we wake for a
+            # target, pay the shortened wait back on the following idle interval.
+            wake = due - .007 if self.pending is not None else due
+            if now >= wake:
+                self.wait_credit_s = max(0., due-now)
+                return
+            readable, _, _ = wait([self.sock], [], [], wake-now)
+            if readable:
+                self.check()
 
     def emit(self, kind, **fields):
         self.sock.send(json.dumps(dict(kind=kind, **fields),allow_nan=False).encode())
@@ -147,6 +192,8 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
     from openarm_driver import Config, SingleArmDriver
     io = Control(channel)
     io.replay_mode = replay_percent is not None
+    home_label = "固定回放加宽启动位" if io.replay_mode else HOME_LABEL
+    wide_start = None
     label = side+"_arm"
     driver = None
     reason = "unknown"
@@ -159,6 +206,9 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
             pass
 
     class MotionConfig(Config):
+        def get_start_config(self):
+            return wide_start if wide_start is not None else super().get_start_config()
+
         def get_stop_config(self):
             return {"moves": []}  # Never execute a parking trajectory on a fault.
 
@@ -202,7 +252,7 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
             self.last_command = np.asarray(read()["q"], dtype=float)
             self.last_command_time_s = time.monotonic()
             io.kind = "homing"
-            stage = "官方回预设位"
+            stage = "移动到" + home_label
             return super()._on_start()
 
         def send_position(self, position):
@@ -214,7 +264,7 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
                 io.emit("feedback", **sample)
             io.check()
             if io.kind == "running" and not 0 <= time.time_ns()-latest < 200_000_000:
-                raise RuntimeError("action expired before dispatch")
+                raise ExpiredVRTarget("action expired before dispatch")
             if io.replay_mode and io.kind in ("ready","replaying","end_hold"):
                 if io.kind == "ready":
                     scale = ramp.step(time.monotonic(), replay_percent/100)
@@ -257,12 +307,15 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
         import sys
         from pathlib import Path
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-        from vr_gravity import Bus, CAP, Gravity, Ramp
+        from vr_gravity import Bus, CAP, ExpiredVRTarget, Gravity, Ramp
         gravity, ramp = Gravity(side), Ramp(immediate=not io.replay_mode)
         if io.replay_mode:
             from field_reference import replay_config_type
             cfg = replay_config_type(MotionConfig)("openarm_pedestal")
         else:
+            if CAPTURE_WIDE_HOME:
+                from four_camera.hand_start import driver_config
+                wide_start = driver_config()["start"]
             cfg = MotionConfig("openarm_pedestal")
         limits = cfg.get_joint_limits(label)
         if io.replay_mode:
@@ -324,7 +377,7 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
                     if goal_since is None: goal_since = now
                     if now-goal_since >= .20:
                         io.kind = "home_ready" if official else "ready"
-                        stage = ("加宽启动位待命" if io.replay_mode else "官方启动位待命") if official else "示范起点待命"
+                        stage = home_label+"待命" if official else "示范起点待命"
                         ready_since = now
                         io.emit(io.kind)
                 else:
@@ -349,30 +402,40 @@ def run(side, channel, replay_percent=None, gravity_percent=DEFAULT_PERCENT):
             if io.pending is not None:
                 m, io.pending = io.pending, None
                 target = accept_target(m["q"],q,limits,m["stamp"],time.time_ns(),
-                                       side=side)
+                                       side=side, arch=RELEASE.arch)
                 latest = m["stamp"]
                 if trial_started is None: trial_started = now
                 io.kind = "running"
                 stage = "执行策略"
             if io.kind == "running":
-                if not 0 <= time.time_ns()-latest < 200_000_000:
-                    raise RuntimeError("执行中预测已过期")
                 if now-trial_started >= TRIAL_SECONDS:
                     raise RuntimeError("达到单次策略试验时长上限")
-            if io.kind in ("running", "approach", "replaying", "end_hold") and np.any(
-                    np.abs(driver.last_command-q) > [.15]*7+[.55]):
-                raise RuntimeError("跟踪偏差过大：" + pose_error(q, driver.last_command))
+            if io.kind in ("running", "approach", "replaying", "end_hold"):
+                check_tracking(driver.last_command, q)
             # Keep both the pilot rates and the official driver's own checks active.
             dt = min(max(now-tick,0),.04)
             tick = now
             if io.kind == "running":
+                if not 0 <= time.time_ns()-latest < 200_000_000:
+                    io.wait_for_replacement(latest, ACTION_REPLACEMENT_WAIT_NS)
+                    continue
                 cmd = policy_step(driver.last_command, target, dt)
             else:
                 bound = np.array([JOINT_RATE]*7+[GRIP_RATE])*dt
                 cmd = driver.last_command + np.clip(target-driver.last_command,-bound,bound)
-            if not driver.send_position(cmd):
+            try:
+                sent = driver.send_position(cmd)
+            except ExpiredVRTarget:
+                if io.kind != "running" or not ACTION_REPLACEMENT_WAIT_NS:
+                    raise
+                io.wait_for_replacement(latest, ACTION_REPLACEMENT_WAIT_NS)
+                continue
+            if not sent:
                 raise RuntimeError("official driver rejected target")
-            time.sleep(.014)
+            if RELEASE.arch == "official-cnn" and not io.replay_mode and io.kind in ("ready","running"):
+                io.wait_policy_tick()
+            else:
+                time.sleep(.014)
     except BaseException as exc:
         reason = f"{stage}: {str(exc) or type(exc).__name__}"
     finally:

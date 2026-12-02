@@ -30,10 +30,22 @@ def arm_fault():
     return bool(path and Path(path).is_file())
 
 
+def arm_fault_hint():
+    if Path(os.environ["CAPTURE_ARM_FAULT"]).with_name("usb-start-pose-unconfirmed").is_file():
+        return ("启动已停止：USB 手柄未确认连续新鲜的双手位姿且按键、扳机松开。"
+                "请拿起两只手柄，在头显前分开轻动，松开按键和扳机，再重新启动采集。")
+    return ARM_FAULT_HINT
+
+
 def capture_snapshot():
     snapshot = control.snapshot()
+    if control.fixed_start:
+        snapshot.update(fixed_start=True)
+        if control.phase == "idle":
+            snapshot["ready"] = False
+            snapshot["blocked"] = snapshot["reason"] if snapshot["result"] else "按手柄提示，X 对齐并开录"
     if arm_fault():
-        snapshot.update(arm_fault=True, ready=False, blocked=ARM_FAULT_HINT, arms={})
+        snapshot.update(arm_fault=True, ready=False, blocked=arm_fault_hint(), arms={})
     return snapshot
 
 
@@ -53,13 +65,15 @@ async def monitor_status():
 
 def require_unlocked():
     if arm_fault():
-        raise ValueError(ARM_FAULT_HINT)
+        raise ValueError(arm_fault_hint())
     if stop_state != "idle":
         raise ValueError("本次会话已请求软件停止，不能重新启动")
 
 
-def start():
+def start(*, hand_fixed=False):
     require_unlocked()
+    if control.fixed_start and not hand_fixed:
+        raise ValueError("固定起点采集只由手柄 X 发起；不能绕过首帧核对")
     if os.environ.get("CAPTURE_DATASET"):
         try:
             check_storage(os.environ["CAPTURE_DATASET"])
@@ -70,9 +84,11 @@ def start():
     upstream.state.collecting = True
 
 
-def finish(result, reason="Operator"):
+def finish(result, reason="Operator", *, hand_fixed=False):
     if result == "success":
         require_unlocked()
+        if control.fixed_start and not hand_fixed:
+            raise ValueError("固定起点采集请用手柄 X 结束本条")
     control.finish(result, reason)
     upstream.state.collecting = False
 
@@ -80,9 +96,13 @@ def finish(result, reason="Operator"):
 def arm(command, stamp=None):
     if command == "start":
         require_unlocked()
-    control.invalidate(command)
+        if control.fixed_start and (control.phase != "idle" or
+                any(status in ("started","aligned") for status in control.status.values())):
+            raise ValueError("固定起点会话中，已使能时请使用手柄确认回位，不要重复 Start")
+    stamp = time.time_ns() if stamp is None else stamp
+    control.invalidate(command, stamp)
     upstream.node.send_output("arm_command", pa.array([command]),
-                              {"timestamp": time.time_ns() if stamp is None else stamp})
+                              {"timestamp": stamp})
 
 
 @upstream.app.post("/arm/soft-stop")
@@ -177,6 +197,26 @@ async def capture_request(request: Request):
 class GuardedNode:
     def __init__(self, raw):
         self.raw = raw
+        self.last_fixed_request = 0
+        self.pending_begin = None
+
+    def _check_begin(self):
+        if self.pending_begin is None:
+            return
+        stamp, epoch = self.pending_begin
+        try:
+            require_unlocked()
+            if not 0 <= time.time_ns() - stamp < 200_000_000 or stamp <= control.invalidated_ns:
+                raise ValueError("X 请求已失效，松开后再按")
+            if control.phase != "idle" or any(e is not None and e > epoch for e in control.epoch.values()):
+                raise ValueError("采集状态或启动批次已变化")
+            if control.blocked() or any(control.epoch.get(s) != epoch for s in ("left", "right")):
+                return  # Independent Dora edges can deliver this X before the last ALIGNED.
+            start(hand_fixed=True)
+        except ValueError as error:
+            self.raw.send_output("fixed_ui_status", pa.array(["begin_rejected"]),
+                                 {"request_ns": stamp, "reason": str(error)})
+        self.pending_begin = None
 
     def __getattr__(self, name):
         return getattr(self.raw, name)
@@ -195,14 +235,46 @@ class GuardedNode:
                 if type(stamp) is int and 0 <= time.time_ns() - stamp < 200_000_000:
                     action = event["value"][0].as_py()
                     try:
-                        if action == "arm_start" and control.phase == "idle":
+                        if action == "fixed_begin" and control.fixed_start:
+                            epoch = metadata.get("start_epoch")
+                            if stamp <= self.last_fixed_request or type(epoch) is not int:
+                                raise ValueError("Expired fixed-start request or mismatched arm epoch")
+                            self.last_fixed_request = stamp
+                            self.pending_begin = (stamp, epoch)
+                        elif action == "fixed_end" and control.fixed_start:
+                            if (control.phase == "recording" and metadata.get("episode_number") == control.episode
+                                    and all(control.epoch.get(s) == metadata.get("start_epoch") for s in ("left","right"))):
+                                finish("success", hand_fixed=True)
+                            elif control.phase in ("starting", "recording") and metadata.get("episode_number") == control.episode:
+                                finish("fail", "结束请求与录制状态或启动批次不符")
+                        elif action == "arm_start" and control.phase == "idle":
                             arm("start", stamp)
-                        elif action == "toggle" and control.phase == "idle":
+                        elif action == "toggle" and control.phase == "idle" and not control.fixed_start:
                             start()
-                        elif action == "toggle" and control.phase == "recording":
+                        elif action == "toggle" and control.phase == "recording" and not control.fixed_start:
                             finish("success")
                     except ValueError as error:
                         print(f"Native controller: {error}", flush=True)
+                        if (action == "fixed_begin" and control.fixed_start and control.phase == "idle"
+                                and not (self.pending_begin and self.pending_begin[0] == stamp)):
+                            self.raw.send_output("fixed_ui_status", pa.array(["begin_rejected"]),
+                                                 {"request_ns":stamp, "reason":str(error)})
+                    asyncio.get_running_loop().create_task(upstream._notify_state_changed())
+                elif (control.fixed_start and control.phase == "idle" and type(stamp) is int
+                      and event["value"][0].as_py() == "fixed_begin"):
+                    self.raw.send_output("fixed_ui_status", pa.array(["begin_rejected"]),
+                                         {"request_ns":stamp, "reason":"X 请求已过期，松开后再按"})
+                elif (control.fixed_start and control.phase in ("starting", "recording")
+                      and event["value"][0].as_py() == "fixed_end"
+                      and metadata.get("episode_number") == control.episode):
+                    finish("fail", "本条结束请求已过期，未标成功")
+            elif name == "fixed_start_status" and control.fixed_start:
+                if metadata.get("episode_number") == control.episode and control.phase in ("starting","recording"):
+                    status = event["value"][0].as_py()
+                    if status == "fixed_ready" and control.phase == "starting":
+                        control.acknowledge(status, metadata)
+                    elif status == "fixed_failed":
+                        finish("fail", metadata.get("reason") or "固定起点首帧不合格")
                     asyncio.get_running_loop().create_task(upstream._notify_state_changed())
             elif name == "recorder_status":
                 status = event["value"][0].as_py()
@@ -230,6 +302,7 @@ class GuardedNode:
                         finish("fail", "Input timeout: " + blocked)
                 if control.phase == "closing":
                     upstream.state.collecting = False
+            self._check_begin()
         return event
 
 
@@ -298,6 +371,7 @@ def main():
             camera_inputs=os.environ.get(
                 "CAPTURE_CAMERA_INPUTS", "camera_ceiling,camera_wrist_left,camera_wrist_right"
             ).split(","),
+            fixed_start=os.getenv("CAPTURE_FIXED_TASK_START") == "1",
         )
         return GuardedNode(raw)
 

@@ -187,9 +187,29 @@ class StartTest(unittest.TestCase):
             self.assertTrue(json.loads(log.call_args.args[0])["disable_result"].startswith("unconfirmed:"))
 
     def test_generated_capture_drives_direct_to_wide(self):
+        self.check_generated_home(False)
+
+    def test_fixed_home_drives_to_wide_start_with_open_grippers(self):
+        self.check_generated_home(True)
+
+    def test_usb_capture_without_runtime_hand_feedback_never_opens_motion_bus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launch.write_robot_module(root, "hand-delta", None, True)
+            (root/"recorder-ready").touch()
+            (root/"usb-leader-required").touch()
+            trial = Trial(tmp, 1, production=True, paired_state=True)
+            cfg = openarm_driver.Config(str(root/(launch.fixed_start.PROFILE+".yaml")))
+            driver = trial.driver_type(openarm_driver.SingleArmDriver)
+            with patch("vr_gravity.open_probe") as probe, patch("vr_gravity.time.monotonic",side_effect=[0.,11.]):
+                with self.assertRaisesRegex(RuntimeError,"USB"):
+                    driver("left_arm",cfg)
+                probe.assert_not_called()
+
+    def check_generated_home(self, fixed):
         with tempfile.TemporaryDirectory() as tmp, patch.object(openarm_can, "OpenArm", FakeSocket):
             root = Path(tmp)
-            launch.write_robot_module(root, "hand-delta", None)
+            launch.write_robot_module(root, "hand-delta", None, fixed)
             (root / "recorder-ready").touch()
             nodes = yaml.safe_load((root / "robot_real_pedestal.yaml").read_text())["nodes"]
 
@@ -206,7 +226,10 @@ class StartTest(unittest.TestCase):
                 self.assertTrue(arm.start())
                 self.assertEqual(bus.events.count("enable"), 1)
                 moves = cfg.get_start_config()["moves"]
-                self.assertEqual([m["name"] for m in moves], [launch.hand_start.PROFILE])
+                profile = launch.fixed_start if fixed else launch.hand_start
+                self.assertEqual([m["name"] for m in moves], [profile.PROFILE])
+                self.assertEqual("--align-trigger" in args, not fixed)
+                self.assertEqual(moves[0]["position"], profile.positions())
                 rows = list(map(json.loads, Path(arm.trace.name).read_text().splitlines()))
                 n = int(moves[0]["hz"] * moves[0]["duration"])
                 self.assertEqual(len(rows), n)

@@ -13,6 +13,7 @@ from queue import Empty, SimpleQueue
 HERE = Path(__file__).resolve().parent
 SDK_PY = HERE.parents[1]/"upstream/dora-openarm-data-collection/.venv/bin/python"
 from deployment_release import selected_release
+from task_reference import ACTION_ACCEPT_AGE_NS
 RELEASE = selected_release()
 BASE = RELEASE.checkpoint.parent.parent if RELEASE.legacy else RELEASE.checkpoint.parent
 SIDES = ("left", "right")
@@ -107,19 +108,21 @@ class LiveSession:
 
 
 def predict_live(session, path, policy=None, on_prediction=None, on_observation=None):
-    import cv2
     import numpy as np
     import torch
-    from shadow import ShadowPolicy
-    from shadow_inputs import PERIOD_NS, VIEWS, pack_snapshot
+    from shadow import workbench_policy
+    from shadow_inputs import PERIOD_NS, VIEWS, decode_cameras, pack_snapshot
+    from deployment_release import OFFICIAL_RUNS
+    from concurrent.futures import ThreadPoolExecutor
     sys.path.insert(0, str(HERE.parent/"four_camera"))
     from bridge import Client
-    from contextlib import closing
+    from contextlib import closing, nullcontext
 
     if policy is None:
-        policy = ShadowPolicy(RELEASE.checkpoint, "cuda", True, release=RELEASE)
+        policy = workbench_policy(RELEASE, "cuda")
     rng = torch.Generator(device="cuda").manual_seed(724)
-    with closing(Client(path)) as camera:
+    parallel = RELEASE.arch in OFFICIAL_RUNS
+    with closing(Client(path)) as camera, (ThreadPoolExecutor(4) if parallel else nullcontext()) as pool:
         prev = None
         anchor = time.time_ns()+PERIOD_NS
         while not session.locked.is_set():
@@ -140,10 +143,8 @@ def predict_live(session, path, policy=None, on_prediction=None, on_observation=
                     m.get("image_transform") != ("identity-v1" if k=="chest" else "rot180-v1") or
                     m.get("transform_applied_at") != "four-camera-service-before-store"):
                     raise ValueError("unexpected camera role/orientation")
-                bgr = cv2.imdecode(np.frombuffer(f.image,np.uint8),cv2.IMREAD_COLOR)
-                if bgr is None:
-                    raise ValueError("bad JPEG")
-                cams[k] = m["timestamp_ns"], bgr
+                cams[k] = m["timestamp_ns"], f.image
+            cams = decode_cameras(cams, pool)
             arms = {s:(t,np.asarray(q,np.float32)) for s,(t,q) in session.at(anchor).items()}
             x, q = pack_snapshot(anchor,cams,arms)
             if on_observation is not None:
@@ -153,7 +154,7 @@ def predict_live(session, path, policy=None, on_prediction=None, on_observation=
                 if time.time_ns()-anchor >= PERIOD_NS:
                     raise ValueError("missed inference deadline")
                 pred = policy.predict(ts,np.stack([prev[1],x]),np.stack([prev[2],q]),rng)
-                if time.time_ns()-anchor >= PERIOD_NS:
+                if time.time_ns()-anchor >= ACTION_ACCEPT_AGE_NS:
                     raise ValueError("expired prediction")
                 if not session.locked.is_set():
                     if on_prediction is not None:

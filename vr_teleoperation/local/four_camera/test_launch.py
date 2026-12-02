@@ -13,6 +13,42 @@ import yaml
 
 
 class LaunchTests(unittest.TestCase):
+    def test_fixed_graph_ack_and_reference(self):
+        import hashlib
+        import numpy as np
+        args = [Path("/tmp/unopened.sock"), Path("/tmp/meta"), Path("/tmp"), "offline"]
+        g = launch.make_graph(*args, real_robot=True, leader="hand-delta",
+                              hand_transport="usb", fixed_task_start=True)
+        n = {x["id"]:x for x in g["nodes"]}
+        self.assertIn("--fixed-task-start", n["leader"]["args"])
+        self.assertIn("--usb", n["leader"]["args"])
+        for key in ("leader","ui"):
+            self.assertEqual(n[key]["inputs"]["fixed_start_status"]["source"],"recorder/fixed_start_status")
+        self.assertEqual(n["recorder"]["env"]["CAPTURE_FIXED_TASK_START"],"1")
+        for side in ("left","right"):
+            self.assertEqual(n["leader"]["inputs"]["obs_"+side]["source"],
+                             n["recorder"]["inputs"][f"arm_{side}_observation"]["source"])
+        archive = launch.LOCAL.parent/"outputs/dp_20261128_202032/data/ep11.npz"
+        with np.load(archive, allow_pickle=False) as ep:
+            row = ep["obs"][1]
+        self.assertEqual(hashlib.sha256(row.astype("<f4").tobytes()).hexdigest(),launch.fixed_start.POSE_SHA)
+        for s, offset in (("left",0),("right",8)):
+            target = launch.fixed_start.positions()[s+"_arm"]
+            np.testing.assert_array_equal(target[:7],launch.hand_start.positions()[s+"_arm"][:7])
+            from dora_openarm_vr.quest_receiver import _map_trigger_to_gripper
+            self.assertEqual(target[7],_map_trigger_to_gripper(0,s))
+            self.assertTrue(launch.fixed_start.in_pose(s,target))
+            self.assertFalse(launch.fixed_start.in_pose(s,row[offset:offset+8]))
+            self.assertTrue(launch.fixed_start.in_pose(s,row[offset:offset+8],launch.fixed_start.LEGACY_PROFILE))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launch.write_robot_module(root, "hand-delta", None, True)
+            path = root/"dataflow.yaml"
+            path.write_text(yaml.safe_dump(g))
+            result = subprocess.run([str(launch.DORA),"validate",str(path)],
+                                    capture_output=True,text=True,timeout=15)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     @patch("launch.subprocess.run")
     @patch("quest_wear.check_quest")
     def test_usb_repair_only_on_permission_error_and_consent(self, check, run):
@@ -74,7 +110,76 @@ class LaunchTests(unittest.TestCase):
             hand_script.write_bytes((launch.LOCAL / hand_script.name).read_bytes())
             result = subprocess.run(["bash", str(hand_script), "capture"], env=env,
                                     capture_output=True, text=True, timeout=5, check=True)
-            self.assertEqual(json.loads(result.stdout), [*defaults, "--leader", "hand-delta"])
+            self.assertEqual(json.loads(result.stdout), [
+                *defaults, "--leader", "hand-delta", "--hand-transport", "usb",
+                "--fixed-task-start"])
+            result = subprocess.run(["bash", str(hand_script), "capture-wifi"], env=env,
+                                    capture_output=True, text=True, timeout=5, check=True)
+            self.assertEqual(json.loads(result.stdout), [
+                *defaults, "--leader", "hand-delta", "--hand-transport", "wifi",
+                "--fixed-task-start"])
+
+            (local / "neck_sim.py").write_text(
+                "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+            )
+            result = subprocess.run(["bash", str(hand_script), "model"], env=env,
+                                    capture_output=True, text=True, timeout=5, check=True)
+            self.assertEqual(json.loads(result.stdout), ["--usb", "--ui"])
+            result = subprocess.run(["bash", str(hand_script), "model-wifi"], env=env,
+                                    capture_output=True, text=True, timeout=5, check=True)
+            self.assertEqual(json.loads(result.stdout), ["--listen", "10.42.0.1", "--ui"])
+
+    def test_internal_usb_launch_leaves_pose_check_to_runtime_without_udp_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            local = root / "local"
+            upstream = root / "upstream/dora-openarm-data-collection"
+            bin_dir = root / "bin"
+            (local / "four_camera").mkdir(parents=True)
+            (upstream / ".venv/bin").mkdir(parents=True)
+            bin_dir.mkdir()
+            log = root / "calls.log"
+
+            script = local / "run_webxr_real_pedestal.sh"
+            script.write_bytes((launch.LOCAL / script.name).read_bytes())
+            for path in (
+                local / "webxr_http_localhost.py",
+                local / "leader_webxr_real_pedestal.yaml",
+                local / "robot_real_pedestal.yaml",
+                local / "prepare_webxr_real_pedestal.sh",
+                local / "webxr_adb_reverse_watch.sh",
+                local / "hand_usb_source.py",
+                local / "four_camera/dora_capture_cli.py",
+                root / "dataflow.yaml",
+                upstream / ".venv/bin/dora",
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# offline fixture\n")
+            python = upstream / ".venv/bin/python"
+            python.write_text('#!/bin/sh\nprintf "python:%s\\n" "$*" >> "$CALL_LOG"\n')
+            python.chmod(0o755)
+            pkexec = bin_dir / "pkexec"
+            pkexec.write_text('#!/bin/sh\nprintf "pkexec:%s\\n" "$*" >> "$CALL_LOG"\n')
+            pkexec.chmod(0o755)
+            ss = bin_dir / "ss"
+            ss.write_text('#!/bin/sh\nprintf "ss:%s\\n" "$*" >> "$CALL_LOG"\nexit 99\n')
+            ss.chmod(0o755)
+
+            env = dict(os.environ, HOME=str(root), CALL_LOG=str(log),
+                       PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                       OPENARM_REAL_DATAFLOW=str(root / "dataflow.yaml"),
+                       OPENARM_LEADER="hand-delta", OPENARM_HAND_TRANSPORT="usb",
+                       OPENARM_CAPTURE_CLI=str(local / "four_camera/dora_capture_cli.py"),
+                       OPENARM_CAPTURE_START_CONFIRMED="1")
+            result = subprocess.run(
+                ["bash", str(script)], env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = log.read_text().splitlines()
+            self.assertFalse(any("hand_usb_source.py" in call for call in calls))
+            prepare = next(i for i, call in enumerate(calls) if call.startswith("pkexec:"))
+            self.assertTrue(calls[prepare].endswith("prepare_webxr_real_pedestal.sh usb"))
+            self.assertFalse(any(call.startswith("ss:") for call in calls))
+            self.assertIn("no hotspot configuration", result.stdout)
 
     @patch("launch.sys.stdin.isatty", return_value=True)
     @patch("builtins.input", return_value="START")
@@ -164,17 +269,19 @@ class LaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             graph = launch.make_graph(root/"sock", root/"meta", root, "offline",
-                                      real_robot=True, leader="hand-delta")
+                                      real_robot=True, leader="hand-delta",
+                                      hand_transport="usb", fixed_task_start=True)
             nodes = {n["id"]: n for n in graph["nodes"]}
             self.assertNotIn("webxr", str(nodes["leader"]))
             self.assertIn("--start-profile " + launch.hand_start.PROFILE, nodes["leader"]["args"])
+            self.assertIn("--usb", nodes["leader"]["args"])
             for s in ("left", "right"):
                 self.assertEqual(nodes["robot"]["inputs"][f"position_{s}"],
                                  nodes["recorder"]["inputs"][f"arm_{s}_action"]["source"])
             self.assertEqual(nodes["ui"]["inputs"]["hand_operator"], "leader/operator")
-            config = root/(launch.hand_start.PROFILE + ".yaml")
-            launch.write_robot_module(root, "hand-delta", None)
-            self.assertEqual(yaml.safe_load(config.read_text()), launch.hand_start.driver_config())
+            config = root/(launch.fixed_start.PROFILE + ".yaml")
+            launch.write_robot_module(root, "hand-delta", None, fixed_task_start=True)
+            self.assertEqual(yaml.safe_load(config.read_text()), launch.fixed_start.driver_config())
             raw = (root/"robot_real_pedestal.yaml").read_bytes()
             for arm in yaml.safe_load(raw)["nodes"][:2]:
                 self.assertIn(f"--config {config}", arm["args"])
@@ -188,6 +295,37 @@ class LaunchTests(unittest.TestCase):
             result = subprocess.run([str(launch.DORA), "validate", str(path)],
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_hand_transport_is_explicit_in_graph_and_provenance(self):
+        args = [Path("/tmp/no.sock"), Path("/tmp/meta.yaml"), Path("/tmp"), "REAL"]
+        with self.assertRaisesRegex(ValueError, "explicit usb or wifi"):
+            launch.make_graph(*args, real_robot=True, leader="hand-delta")
+        usb = launch.make_graph(*args, real_robot=True, leader="hand-delta",
+                                hand_transport="usb", fixed_task_start=True)
+        wifi = launch.make_graph(*args, real_robot=True, leader="hand-delta",
+                                 hand_transport="wifi")
+        usb_leader = next(node for node in usb["nodes"] if node["id"] == "leader")
+        wifi_leader = next(node for node in wifi["nodes"] if node["id"] == "leader")
+        self.assertIn("--usb", usb_leader["args"])
+        self.assertNotIn("--usb", wifi_leader["args"])
+
+        config = launch.service.load_config(launch.HERE / "config.json")
+        metadata = launch.make_metadata(
+            config, "real", "operator", "location", "test",
+            hand_transport="usb")
+        self.assertEqual(metadata["capture_contract"]["hand_transport"], "usb")
+
+    def test_usb_prepare_keeps_can_sequence_outside_hotspot_branch(self):
+        source = (launch.LOCAL / "prepare_webxr_real_pedestal.sh").read_text()
+        wifi_start = source.index('if [[ "$hand_transport" == "wifi" ]]; then')
+        can_start = source.index("for interface in can0 can1; do")
+        wifi_end = source.rfind("fi", wifi_start, can_start)
+        self.assertLess(wifi_start, wifi_end)
+        self.assertLess(wifi_end, can_start)
+        self.assertEqual(source.count("for interface in can0 can1; do"), 1)
+        self.assertIn("Hand transport: USB; hotspot configuration skipped", source)
+        self.assertIn('pkexec "$prepare" "$hand_transport"',
+                      (launch.LOCAL / "run_webxr_real_pedestal.sh").read_text())
 
     def test_sustained_diagnostic_count_is_propagated(self):
         graph = launch.make_graph(Path("/tmp/no.sock"), Path("/tmp/meta.yaml"),

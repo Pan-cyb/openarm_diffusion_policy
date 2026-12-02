@@ -15,6 +15,9 @@ HERE = Path(__file__).resolve().parent
 OUTPUTS = HERE.parents[1] / "outputs"
 LEGACY_ROOT = OUTPUTS / "dp_baseline49_20261123"
 NEW_ROOT = OUTPUTS / "dp_20261128_202032"
+OFFICIAL_RUNS = {"official-cnn": "baseline", "official-transformer": "transformer"}
+DECEMBER_RUNS = {"merged-cnn": "official_dp_20261202_merged74", "dec02-cnn": "official_dp_20261202_only52",
+                 "dec02-cnn-27": "official_dp_20261202_only52_27ep"}
 SELECT_ENV = "OPENARM_DP_RELEASE"
 VIEWS = ("global", "chest", "wrist_left", "wrist_right")
 LEGACY_WEIGHT_SHA = "3b2f300753ef66d3d80ac1794f87c2c7dee031721b80de0e7721f66188b6add6"
@@ -108,11 +111,23 @@ def legacy_release():
 
 def new_release(arch, root=None, verify=True):
     root = NEW_ROOT if root is None else root
-    if arch not in ("cnn", "transformer"):
-        raise ValueError("deployment architecture must be cnn or transformer")
+    if arch not in ("cnn", "transformer", *DECEMBER_RUNS, *OFFICIAL_RUNS):
+        raise ValueError(f"unknown deployment architecture: {arch}")
     data = root / "data"
-    checkpoint = root / arch / "pilot.pt"
-    release_path = root / arch / "release.json"
+    december = arch in DECEMBER_RUNS
+    if december:
+        run = root.parent / DECEMBER_RUNS[arch]
+        checkpoint = run / "cnn/checkpoints/latest.ckpt"
+        reference_run = root.parent / DECEMBER_RUNS["dec02-cnn"] if arch == "dec02-cnn-27" else run
+        data = reference_run / "workbench_reference"
+        release_path = HERE.parent / "official_dp/releases" / f"{arch}.json"
+        arch = "official-cnn"  # Same controller and same prediction limits as the pinned CNN.
+    elif arch in OFFICIAL_RUNS:
+        checkpoint = root.parent / "official_dp_20261128" / OFFICIAL_RUNS[arch] / "checkpoints/latest.ckpt"
+        release_path = HERE.parent / "official_dp/releases" / f"{arch}.json"
+    else:
+        checkpoint = root / arch / "pilot.pt"
+        release_path = root / arch / "release.json"
     manifest_path = data / "manifest.json"
     pin = json.loads(release_path.read_text())
     if set(pin) != RELEASE_FIELDS or pin["arch"] != arch:
@@ -138,6 +153,9 @@ def new_release(arch, root=None, verify=True):
             raise ValueError("selected checkpoint does not match release.json")
         if file_sha256(manifest_path) != pin["manifest_sha256"]:
             raise ValueError("shared manifest does not match release.json")
+        if december and (file_sha256(release.demo) != release.manifest["reference_npz_sha256"] or
+                       file_sha256(reference_run/"data/manifest.json") != release.manifest["training_manifest_sha256"]):
+            raise ValueError("merged training manifest or demonstration history changed")
         _validate_data(release)
     return release
 
@@ -185,17 +203,16 @@ def reference_images(release, episode=None, frame=None):
 
 
 def smoke_prediction(release):
-    """Run one real 32-step DDPM prediction from the pinned start history."""
+    """Exercise the same policy adapter as the workbench, using saved observations."""
     import torch
-    from shadow import ShadowPolicy
+    from shadow import workbench_policy
 
     torch.set_num_threads(2)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         torch.cuda.synchronize()
     started = time.perf_counter()
-    policy = ShadowPolicy(
-        release.checkpoint, device, use_graph=device == "cuda", release=release)
+    policy = workbench_policy(release, device, warm=device == "cuda")
     if device == "cuda":
         torch.cuda.synchronize()
     initialized = time.perf_counter()
@@ -216,10 +233,24 @@ def smoke_prediction(release):
             raise ValueError("release smoke prediction is invalid")
         if first is None:
             first = result[0].astype(float)
+    joint_checks = {}
+    if release.arch in OFFICIAL_RUNS:
+        import yaml
+        from motion_arm import accept_target
+        config = HERE.parents[1]/"upstream/dora-openarm-data-collection/.venv/lib/python3.12/site-packages/openarm_driver/configs/openarm_pedestal.yaml"
+        limits = yaml.safe_load(config.read_text())["joint_limits"]
+        for side, sl in (("left", slice(0,8)), ("right", slice(8,16))):
+            try:
+                accept_target(first[sl], qpos[-1,sl], np.array(limits[side+"_arm"]), 1, 1, side=side, arch=release.arch)
+                joint_checks[side] = "pass"
+            except ValueError as exc:
+                joint_checks[side] = str(exc)
     return {
         "device": device,
-        "cuda_graph": device == "cuda",
-        "ddpm_steps": 32,
+        "cuda_graph": device == "cuda" and release.arch not in OFFICIAL_RUNS,
+        **({"ddim_steps": 8, "weights": "ema_model", "first_target": "t+1",
+            "recorded_start_first_target_joint_check": joint_checks}
+           if release.arch in OFFICIAL_RUNS else {"ddpm_steps": 32}),
         "shape": list(result.shape),
         "finite": True,
         "initialization_ms": (initialized - started) * 1000,
@@ -242,9 +273,9 @@ def inspect(arch, load=False, root=NEW_ROOT):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arch", choices=("cnn", "transformer"))
+    parser.add_argument("arch", choices=("cnn", "transformer", *DECEMBER_RUNS, *OFFICIAL_RUNS))
     parser.add_argument("--load", action="store_true",
-                        help="also load the pinned Route and run one 32-step prediction")
+                        help="also load and exercise the pinned workbench policy on the start history")
     args = parser.parse_args()
     try:
         print(json.dumps(inspect(args.arch, args.load), ensure_ascii=False, indent=2))

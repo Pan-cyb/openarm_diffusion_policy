@@ -14,9 +14,34 @@ import time
 import tkinter as tk
 
 from live_verify import HERE, RELEASE, SDK_PY, SIDES, LiveSession, predict_live
-from motion_arm import DEMO_ID, DEMO_FRAME, LEFT_J5_PREDICTION_BOUND, accept_target
+from motion_arm import DEMO_ID, DEMO_FRAME, TRIAL_SECONDS, prediction_bounds, accept_target
 from trial_recording import TrialRecording
 from gravity_profile import DEFAULT_PERCENT, description as gravity_description
+from task_reference import ACTION_ACCEPT_AGE_NS, ACTION_REPLACEMENT_WAIT_NS, HOME_LABEL
+
+
+class PredictionWakeup:
+    """Wake the Tk owner without calling Tk or sending arm targets from a worker."""
+    def __init__(self, root, drain):
+        self.tk = root.tk
+        self.reader, self.writer = socket.socketpair()
+        self.reader.setblocking(False)
+        self.writer.setblocking(False)
+        def readable(_fd, _mask):
+            self.reader.recv(4096)
+            drain()
+        self.tk.createfilehandler(self.reader, tk.READABLE, readable)
+
+    def notify(self):
+        try:
+            self.writer.send(b"x")
+        except BlockingIOError:
+            pass  # A previous wakeup already makes the socket readable.
+
+    def close(self):
+        self.tk.deletefilehandler(self.reader)
+        self.reader.close()
+        self.writer.close()
 
 
 class MotionSession(LiveSession):
@@ -128,7 +153,7 @@ class MotionSession(LiveSession):
         if self.recorder: self.recorder.finish(stamp,reason)
         self.record(stamp, "pc", {"kind":"stop", "phase":phase, "reason":reason,
                                   "trial_directory":str(self.recorder.path) if self.recorder else None,
-                                  "demo_episode":DEMO_ID, "demo_frame":DEMO_FRAME, "left_j5_prediction_bound_rad":LEFT_J5_PREDICTION_BOUND,
+                                  "demo_episode":DEMO_ID, "demo_frame":DEMO_FRAME, "prediction_abs_bounds_rad":{s:prediction_bounds(RELEASE.arch,s).tolist() for s in SIDES},
                                   "recent_dispatched_targets":list(self.recent_targets)})
         if self.camera is not None and self.camera.poll() is None:
             self.camera.terminate()
@@ -164,26 +189,27 @@ class MotionSession(LiveSession):
             return False
         return True
 
-    def accept(self, anchor, pred, feedback):
+    def accept(self, anchor, pred, feedback, predicted_ns=None):
         if self.locked.is_set(): return
-        if not 0 <= time.time_ns()-anchor < 100_000_000:
+        if not 0 <= time.time_ns()-anchor < ACTION_ACCEPT_AGE_NS:
             raise RuntimeError(f"策略首步已过期：年龄 {(time.time_ns()-anchor)/1e6:.1f} ms")
         self.first_prediction = True
         if self.phase != "running" or anchor <= self.permit_after: return
         now = time.time_ns()
         if self.recorder:
-            self.recorder.put(dict(kind="prediction",anchor_ns=anchor,q_target=pred,q_obs=feedback))
+            self.recorder.put(dict(kind="prediction",anchor_ns=anchor,q_target=pred,q_obs=feedback,
+                                   predicted_ns=predicted_ns,pc_check_ns=now))
         for i, side in enumerate(SIDES):
             sl = slice(8*i,8*i+8)
             try:
                 accept_target(pred[sl],feedback[sl],self.limits[side],anchor,now,
-                              side=side)
+                              side=side, arch=RELEASE.arch)
             except ValueError as exc:
                 raise ValueError(f"{side}: {exc}") from exc
         for i, side in enumerate(SIDES):
             self.send(side,kind="target",stamp=anchor,q=pred[i*8:(i+1)*8])
         self.recent_targets.append({"anchor_ns":anchor, "q_target":list(pred), "q_obs":list(feedback)})
-        if self.recorder: self.recorder.put(dict(kind="sent_to_workers",anchor_ns=anchor))
+        if self.recorder: self.recorder.put(dict(kind="sent_to_workers",anchor_ns=anchor,sent_ns=time.time_ns()))
 
     def capture_observation(self, anchor, frames, q, arms):
         r = self.recorder
@@ -260,10 +286,17 @@ class MotionSession(LiveSession):
 
 
 def load_motion_model():
-    from shadow import ShadowPolicy
+    from deployment_release import OFFICIAL_RUNS
+    from shadow import workbench_policy
     import torch
     torch.set_num_threads(2)
-    return ShadowPolicy(RELEASE.checkpoint, "cuda", True, release=RELEASE)
+    if RELEASE.arch in OFFICIAL_RUNS:
+        lock = Path.home()/".cache/openarm-dp-field/verify.lock"
+        lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with lock.open("a") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return workbench_policy(RELEASE, "cuda")
+    return workbench_policy(RELEASE, "cuda")
 
 
 def launch(gravity_percent=DEFAULT_PERCENT):
@@ -288,9 +321,13 @@ def launch(gravity_percent=DEFAULT_PERCENT):
     status=tk.StringVar(value=model_error or "待机：策略预热完成，没有打开 CAN，不会自动运动。")
     arms={side:tk.StringVar(value=side+"：未连接") for side in SIDES}
     record_enabled=tk.BooleanVar(value=True)
-    tk.Label(root,text=f"真机运动 · OpenArm V2 · {RELEASE.arch}",font=("",18,"bold")).pack(pady=7)
+    edition = (" · 12 月 2 日 52 条 · 27 轮" if RELEASE.checkpoint.parents[2].name == "official_dp_20261202_only52_27ep"
+               else " · 12 月 2 日 52 条 · 7 轮" if RELEASE.manifest.get("cohort") == "20261202-only"
+               else " · 74 条合并版" if "training_manifest_sha256" in RELEASE.manifest else "")
+    tk.Label(root,text=f"真机运动 · OpenArm V2 · {RELEASE.arch}{edition}",font=("",18,"bold")).pack(pady=7)
     tk.Label(root,text=f"原 PD · J1–J7 首条位置指令即使用 {gravity_percent}% 模型重力（限幅）").pack()
-    tk.Label(root,text=f"左 J5 原始预测偏差上限 {LEFT_J5_PREDICTION_BOUND:.2f} rad；电机指令限速不变。").pack()
+    label = "双臂 J1–J7" if RELEASE.arch == "official-cnn" else "左 J5"
+    tk.Label(root,text=f"{label} 原始预测偏差范围 ±{prediction_bounds(RELEASE.arch,'left')[4]:.2f} rad；电机指令限速不变。").pack()
     tk.Label(root,text="①只查询。点击②才授权使能和移动；复位不会回位。\n保持工作区净空，实体急停可及。失能可能导致下落。").pack()
     tk.Label(root,textvariable=status,wraplength=540).pack()
     record_box=tk.Checkbutton(root,text="④起记录拉抽屉实验（四路画面＋关节，保存至外盘）",
@@ -330,7 +367,11 @@ def launch(gravity_percent=DEFAULT_PERCENT):
             if record_enabled.get():
                 trial_meta = {
                     "stop_log":str(s.stop_log), "demo_episode":DEMO_ID, "demo_frame":DEMO_FRAME,
-                    "checkpoint":str(RELEASE.checkpoint),
+                    "checkpoint":str(RELEASE.checkpoint), "startup_waypoint":HOME_LABEL,
+                    "trial_max_seconds":TRIAL_SECONDS,
+                    "action_accept_age_ms":ACTION_ACCEPT_AGE_NS//1_000_000,
+                    "action_replacement_grace_ms":ACTION_REPLACEMENT_WAIT_NS//1_000_000,
+                    "prediction_abs_bounds_rad":{s:prediction_bounds(RELEASE.arch,s).tolist() for s in SIDES},
                     "arm_gravity":gravity_description(s.gravity_percent)}
                 if not RELEASE.legacy:
                     trial_meta["deployment_release"] = RELEASE.record()
@@ -370,7 +411,7 @@ def launch(gravity_percent=DEFAULT_PERCENT):
 
     check=tk.Button(root,text="① 查双臂状态（不运动）",command=inspect_arms)
     check.pack(fill="x",padx=14,pady=4)
-    home=tk.Button(root,text="② 确认使能并移动到官方启动位",command=prepare,state="disabled")
+    home=tk.Button(root,text=f"② 确认使能并移动到{HOME_LABEL}",command=prepare,state="disabled")
     home.pack(fill="x",padx=14,pady=4)
     # Resolve the session on click: reset replaces s but keeps these Tk widgets.
     demo=tk.Button(root,text=f"③ 已核对路径，移动到示范起点（示范 {DEMO_ID} / 帧 {DEMO_FRAME}）",command=lambda: s.move_to_demo(),state="disabled")
@@ -383,7 +424,9 @@ def launch(gravity_percent=DEFAULT_PERCENT):
         class PreflightComplete(Exception):
             pass
         def measured(ts,p,q):
-            s.events.put(("target",(ts,p.tolist(),q.tolist())))
+            predicted_ns = time.time_ns()
+            s.events.put(("target",(ts,p.tolist(),q.tolist(),predicted_ns)))
+            if wakeup is not None: wakeup.notify()
             if once:
                 raise PreflightComplete
         try:
@@ -418,8 +461,8 @@ def launch(gravity_percent=DEFAULT_PERCENT):
                         raise RuntimeError("相机失去有效输入")
         except Exception as exc:
             s.events.put(("fault",f"相机监测：{type(exc).__name__}: {exc}"))
-    def tick():
-        nonlocal model_path,preflight_started
+    def drain_events():
+        nonlocal model_path
         try:
             for side,text in s.inputs(): arms[side].set(side+"："+text)
             if not s.locked.is_set():
@@ -439,6 +482,13 @@ def launch(gravity_percent=DEFAULT_PERCENT):
                     if k=="target":
                         s.accept(*v)
                         if s.phase=="resync": s.phase="ready"
+        except Exception as exc: stop(str(exc))
+
+    def tick():
+        nonlocal preflight_started
+        drain_events()
+        try:
+            if not s.locked.is_set():
                 if model_path is not None and s.checked==set(SIDES) and not preflight_started:
                     preflight_started=True
                     s.background(policy_thread,*model_path,True)
@@ -460,8 +510,8 @@ def launch(gravity_percent=DEFAULT_PERCENT):
                         "inspected":model_error or "双臂八轴均回报未使能。点②才会使能并移动。",
                         "loading":"准备真实相机","preflight":"等待双臂反馈与实时预测",
                         "enabling":"正在确认双臂使能，尚未发送回位目标",
-                        "homing":"等待官方位反馈：已到位 " + ("、".join(sorted(s.home_ready)) or "无") + "；两侧到位才开放③",
-                        "home_ready":"双臂已到官方启动位，③可用；确认路径净空再点击",
+                        "homing":f"等待{HOME_LABEL}反馈：已到位 " + ("、".join(sorted(s.home_ready)) or "无") + "；两侧到位才开放③",
+                        "home_ready":f"双臂已到{HOME_LABEL}，③可用；确认路径净空再点击",
                         "approach":f"正在限速移动到 episode {DEMO_ID} 示范起点","resync":"已到示范起点，重新对齐观测",
                         "ready":"已到示范起点；核对抽屉、方块和双臂后才点④",
                         "running":"DP 正在控制双臂"}[s.phase])
@@ -491,12 +541,17 @@ def launch(gravity_percent=DEFAULT_PERCENT):
         wait()
     root.bind("<Escape>",lambda e:stop())
     root.protocol("WM_DELETE_WINDOW",close)
-    tick();root.mainloop()
+    from deployment_release import OFFICIAL_RUNS
+    wakeup = PredictionWakeup(root,drain_events) if RELEASE.arch in OFFICIAL_RUNS else None
+    try:
+        tick();root.mainloop()
+    finally:
+        if wakeup is not None: wakeup.close()
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    parser.add_argument("--trial-left-j5",action="store_true",help="兼容旧命令；左 J5 默认已为 0.50 rad")
+    parser.add_argument("--trial-left-j5",action="store_true",help="兼容旧命令；左 J5 原始预测范围见所选模型的面板")
     parser.add_argument("--no-gravity",action="store_true",help="保留原 PD，零前馈对照")
     args=parser.parse_args()
     launch(0 if args.no_gravity else DEFAULT_PERCENT)

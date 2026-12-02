@@ -7,13 +7,27 @@ python="$root/.venv-dp/bin/python"
 unset OPENARM_DP_RELEASE
 deployment=
 case "${1:-}" in
-  --help|-h) printf '用法：%s [--new-cnn|--new-transformer [--inspect-only|--align-scene|--compare-start [会话目录]] | --no-gravity | --fixed-replay 0|25|50|75|100 [--inspect-only] | --pdff-sweep | --pdff-sim [--pose home|bent] | --setup-permissions | --check | --camera-timing | --replay-last | --align-scene | --compare-start [会话目录]]\n默认 DP 使用原 PD＋100%% 模型重力；--new-cnn/--new-transformer 选择已绑定 release 的新模型且仍使用 100%% 模型重力。--inspect-only 仅离线校验并加载所选新模型。\n' "$0"; exit 0 ;;
-  --new-cnn|--new-transformer)
-    deployment=${1#--new-}
+  --help|-h) printf '用法：%s [--dec02-cnn-27|--dec02-cnn|--merged-cnn|--official-cnn|--official-transformer|--new-cnn|--new-transformer [--inspect-only|--align-scene|--compare-start [会话目录]] | --no-gravity | --fixed-replay 0|25|50|75|100 [--inspect-only] | --pdff-sweep | --pdff-sim [--pose home|bent] | --setup-permissions | --check | --camera-timing | --replay-last | --align-scene | --compare-start [会话目录]]\n--dec02-cnn-27 与 --dec02-cnn：12 月 2 日 52 条的 27 轮、7 轮版。--merged-cnn：74 条合并版。三者均为当日示范 3。--official-*：原 22 条官方 EMA，另支持 --replay-only。--new-*：本地模型。均保留原 PD＋100%% 模型重力；--inspect-only 仅离线加载并检查。\n' "$0"; exit 0 ;;
+  --dec02-cnn-27|--dec02-cnn|--merged-cnn|--new-cnn|--new-transformer|--official-cnn|--official-transformer)
+    deployment=${1#--}
+    deployment=${deployment#new-}
     export OPENARM_DP_RELEASE=$deployment
     shift
     [[ -x "$python" ]] || { echo '缺少训练环境。' >&2; exit 1; }
     export PYTHONPATH="$root/openarm_v2/upstream/diffusion_policy${PYTHONPATH:+:$PYTHONPATH}"
+    if [[ $deployment == official-* || $deployment == merged-cnn || $deployment == dec02-cnn* ]]; then
+      export PYTHONPATH="$root/vr_teleoperation/local/official_dp:$PYTHONPATH"
+      if [[ ${1:-} == --replay-only || ${1:-} == --inspect-only ]]; then
+        mkdir -p -m 700 "$HOME/.cache/openarm-dp-field"
+        exec 8>>"$HOME/.cache/openarm-dp-field/verify.lock"
+        flock -n 8 || { echo "训练或现场会话正在使用工作台，未运行离线推理。"; exit 1; }
+      fi
+      if [[ ${1:-} == --replay-only ]]; then
+        [[ $deployment == official-* ]] || { echo '12 月版不使用旧发布版的固定回放入口。'; exit 2; }
+        (( $# == 1 )) || exit 2
+        exec "$python" -B "$root/vr_teleoperation/local/official_dp/replay_workbench.py" "$deployment"
+      fi
+    fi
     inspect_args=()
     [[ "${1:-}" == --inspect-only ]] && inspect_args+=(--load)
     "$python" -B "$pilot/deployment_release.py" "$deployment" "${inspect_args[@]}"
@@ -113,6 +127,8 @@ if [[ -n "$down" ]]; then
   down=$(inspect)
   [[ -z "$down" ]] || { echo "CAN 未就绪：$down" >&2; exit 1; }
 fi
-echo '① 查状态 → ② 确认使能并到官方启动位 → ③ 示范起点 → ④ 开始 DP。复位不运动。'
+home_label=官方启动位
+[[ $deployment != official-cnn && $deployment != merged-cnn && $deployment != dec02-cnn* ]] || home_label='加宽启动位（左右各外移 4 cm）'
+echo "① 查状态 → ② 确认使能并到${home_label} → ③ 示范起点 → ④ 开始 DP。复位不运动。"
 export PYTHONPATH="$root/openarm_v2/upstream/diffusion_policy${PYTHONPATH:+:$PYTHONPATH}"
 exec "$python" -B "$pilot/live_motion.py" "$@"

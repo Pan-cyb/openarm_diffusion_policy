@@ -1,0 +1,8 @@
+{
+  "arch": "official-transformer",
+  "checkpoint_sha256": "d029502ae4e9d0e91a910fe8b9447f6cb83a9f0c226a84089d11d1fc39f84efd",
+  "manifest_sha256": "753628867fd81941dc96fd1b5df1c9c70d137190cec70735bb08617a048dd307",
+  "episode": 11,
+  "frame": 1,
+  "pose_sha256": "430f25e8bfae5477309955f2f67ec8ee2625461d4fdfdaef9ebb251420d1c6c5"
+}

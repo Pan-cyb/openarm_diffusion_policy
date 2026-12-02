@@ -7,6 +7,17 @@ VIEWS = ("global", "chest", "wrist_left", "wrist_right")
 PERIOD_NS = 100_000_000
 
 
+def decode_cameras(encoded, pool=None):
+    """Decode independent stored-orientation JPEGs, without changing any pixels."""
+    def decode(item):
+        view, (stamp, jpeg) = item
+        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"bad JPEG: {view}")
+        return view, (stamp, image)
+    return dict((map if pool is None else pool.map)(decode, encoded.items()))
+
+
 def pack_snapshot(anchor_ns, cameras, arms):
     """Named (host receipt ns, payload) samples, after storage-orientation transform."""
     if set(cameras) != set(VIEWS) or set(arms) != {"left", "right"}:

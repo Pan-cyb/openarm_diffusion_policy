@@ -13,12 +13,155 @@ from unittest.mock import Mock, patch
 import numpy as np
 import openarm_driver
 
-from live_motion import MotionSession, launch
+from live_motion import MotionSession, PredictionWakeup, launch
 from live_arm_probe import MotorStatusMismatch
 from motion_arm import accept_target, await_enable, ArrivalWindow, Control, DEMO, DEMO_FRAME, policy_step, run, task_start_pose
 
 
 class GuardTests(unittest.TestCase):
+    def test_dec27_trial_duration(self):
+        from motion_arm import TRIAL_SECONDS
+        self.assertEqual(TRIAL_SECONDS, 60 if os.environ.get("OPENARM_DP_RELEASE") == "dec02-cnn-27" else 45)
+
+    def test_tracking_limits_do_not_depend_on_gripper_position(self):
+        from motion_arm import check_tracking
+        for grip in (0., .785):
+            last = np.zeros(8)
+            last[7] = grip
+            for error in (-.152, .152):
+                q = last.copy()
+                q[6] = np.sign(error)*.15
+                check_tracking(last, q)
+                q[6] = error
+                with self.assertRaisesRegex(RuntimeError,"跟踪偏差"):
+                    check_tracking(last, q)
+
+    def test_expired_target_only_waits_for_new_packet_within_original_deadline(self):
+        anchor = 1_000_000_000
+        for delay, message, error in [(4,"target",None), (99,"target",None), (99,"stop","PC stop"),
+                                      (4,"ping","已过期"), (100,"target","已过期")]:
+            with self.subTest(delay=delay, message=message), ExitStack() as stack:
+                a,b = socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                stack.enter_context(a); stack.enter_context(b)
+                c = Control(a)
+                c.kind, c.last_anchor = "running", anchor
+                now = [anchor+200_000_000]
+                def wait(read, write, exc, timeout):
+                    if now[0] == anchor+200_000_000:
+                        b.send(json.dumps(dict(kind=message,stamp=anchor+100_000_000,
+                                               mono=time.monotonic(),q=[0.]*8)).encode())
+                        now[0] += delay*1_000_000
+                    else:
+                        now[0] += round(timeout*1e9)
+                def attempt():
+                    c.wait_for_replacement(anchor,100_000_000,wall=lambda:now[0],clock=lambda:now[0],wait=wait)
+                if error:
+                    with self.assertRaisesRegex(RuntimeError,error):
+                        attempt()
+                else:
+                    attempt()
+                    self.assertEqual(c.pending["stamp"],anchor+100_000_000)
+                b.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    b.recv(8192)
+
+    def test_selected_policy_action_deadline_on_pc_and_workers(self):
+        s = MotionSession()
+        s.phase, s.permit_after, s.send = "running", 0, Mock()
+        stamp = 1_000_000_000
+        limit = 200_000_000 if os.environ.get("OPENARM_DP_RELEASE") == "dec02-cnn-27" else 100_000_000
+        from task_reference import ACTION_REPLACEMENT_WAIT_NS
+        self.assertEqual(ACTION_REPLACEMENT_WAIT_NS, 100_000_000 if limit == 200_000_000 else 0)
+        q = np.zeros(16)
+        s.limits = {side: np.tile([-2., 2.], (8,1)) for side in ("left","right")}
+        for age in (-1, 100_200_000, limit-1, limit, limit+1):
+            with self.subTest(age=age), patch("live_motion.time.time_ns",return_value=stamp+age):
+                s.send.reset_mock()
+                if 0 <= age < limit:
+                    s.accept(stamp,q,q)
+                    self.assertEqual(s.send.call_count, 2)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "过期"):
+                        s.accept(stamp,q,q)
+                    s.send.assert_not_called()
+                for side, limits in s.limits.items():
+                    if 0 <= age < limit:
+                        accept_target(q[:8],q[:8],limits,stamp,stamp+age,side=side)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "expired"):
+                            accept_target(q[:8],q[:8],limits,stamp,stamp+age,side=side)
+
+    def test_worker_wait_wakes_for_target_and_repays_time(self):
+        for dispatch_ms, sent_ms in [(86.59,86.49), (85.53,84.10)]:
+            with self.subTest(dispatch=dispatch_ms), ExitStack() as stack:
+                a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                stack.enter_context(a); stack.enter_context(b)
+                c=Control(a); c.kind="running"
+                base_time=time.monotonic()
+                now=[base_time+dispatch_ms/1000]
+                anchor=1795932010000000000
+                b.send(json.dumps(dict(kind="target",stamp=anchor,q=[0.]*8)).encode())
+                def wait(read,write,exc,seconds):
+                    import select
+                    result=select.select(read,write,exc,0)
+                    if not result[0]: now[0]+=seconds
+                    return result
+                self.assertLessEqual(sent_ms,dispatch_ms)
+                with patch("motion_arm.time.monotonic",side_effect=lambda:now[0]):
+                    c.wait_policy_tick(clock=lambda:now[0],wait=wait)
+                    age=round((now[0]-base_time)*1e9)
+                    self.assertEqual(c.pending["stamp"],anchor)
+                    accept_target(c.pending["q"],[0.]*8,np.tile([-2.,2.],(8,1)),anchor,anchor+age)
+                    c.pending=None
+                    b.send(json.dumps(dict(kind="ping",mono=now[0])).encode())
+                    c.wait_policy_tick(clock=lambda:now[0],wait=wait)
+                self.assertAlmostEqual((now[0]-base_time)*1000,dispatch_ms+28,places=4)
+                with self.assertRaisesRegex(ValueError,"expired"):
+                    accept_target([0.]*8,[0.]*8,np.tile([-2.,2.],(8,1)),anchor,anchor+100_100_000)
+
+    def test_stop_during_worker_wait_preempts_pending_target(self):
+        a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        with a,b:
+            c=Control(a); c.kind="running"
+            b.send(json.dumps(dict(kind="target",stamp=1,q=[0.]*8)).encode())
+            c.check()  # Already pending, as can happen inside send_position.
+            b.send(b'{"kind":"stop"}')
+            with self.assertRaisesRegex(RuntimeError,"PC stop"):
+                c.wait_policy_tick()
+
+    def test_prediction_wakes_tcl_without_timer_and_still_checks_anchor_age(self):
+        import _tkinter
+        import tkinter as tk
+        root = tk.Tcl()  # Real Unix Tk notifier; no display or robot interface.
+        s = MotionSession()
+        s.phase, s.permit_after = "running", 0
+        s.send = Mock()
+        s.limits = {side:np.tile([-2.,2.],(8,1)) for side in ("left","right")}
+        owner = threading.get_ident()
+        handled, errors = [], []
+        def drain():
+            _, payload = s.events.get_nowait()
+            handled.append(threading.get_ident())
+            try:
+                s.accept(*payload)
+            except RuntimeError as exc:
+                errors.append(str(exc))
+        wake = PredictionWakeup(root, drain)
+        self.addCleanup(wake.close)
+        anchor = 1795930231074444715
+        for age in (82_000_000, 105_500_000):
+            with patch("live_motion.time.time_ns",return_value=anchor+age):
+                def produce():
+                    s.events.put(("target",(anchor,[.01]*16,[0.]*16,anchor+80_000_000)))
+                    wake.notify()
+                worker = threading.Thread(target=produce)
+                worker.start(); worker.join()
+                self.assertEqual(root.tk.dooneevent(_tkinter.FILE_EVENTS|_tkinter.DONT_WAIT),1)
+        self.assertEqual(handled, [owner, owner])
+        self.assertEqual(len(errors),1)
+        self.assertIn("105.5", errors[0])
+        self.assertEqual([c.kwargs["stamp"] for c in s.send.call_args_list], [anchor,anchor])
+
     @unittest.skipUnless(os.environ.get("DISPLAY"), "requires Tk display")
     def test_actual_buttons_after_in_place_reset(self):
         import gc
@@ -58,8 +201,10 @@ class GuardTests(unittest.TestCase):
             root.destroy()
 
     def test_default_left_j5_prediction_envelope(self):
+        official = os.environ.get("OPENARM_DP_RELEASE") == "official-cnn"
         for i, delta, passes in [(4,.4127,True),(4,.50,True),(4,-.50,True),
-                                 (4,.5001,False),(12,.4127,False),(3,.4127,False)]:
+                                 (4,.509097546339,official),(4,.5733,official),(4,.65,official),(4,.6501,False),
+                                 (4,-.5001,official),(12,.4127,official),(3,.4127,official)]:
             with self.subTest(i=i,delta=delta):
                 s=MotionSession(); s.phase="running"; s.permit_after=0; s.send=Mock()
                 s.limits={side:np.tile([-2.,2.],(8,1)) for side in ("left","right")}
@@ -70,6 +215,18 @@ class GuardTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError): s.accept(time.time_ns(),q,[0.]*16)
                     s.send.assert_not_called()
+
+    def test_official_cnn_symmetric_joint_bounds_and_unchanged_gripper(self):
+        limits=np.tile([-2.,2.],(8,1))
+        for side in ("left","right"):
+            for axis in range(8):
+                for sign in (-1,1):
+                    limit=.65 if axis<7 else 1.05
+                    x=np.zeros(8); x[axis]=sign*limit
+                    accept_target(x,np.zeros(8),limits,1,1,side=side,arch="official-cnn")
+                    x[axis]+=sign*.0001
+                    with self.assertRaises(ValueError):
+                        accept_target(x,np.zeros(8),limits,1,1,side=side,arch="official-cnn")
 
     def test_small_reversals_softened_without_overshoot_or_faster_large_moves(self):
         zero = np.zeros(8); last = zero.copy()
@@ -93,13 +250,13 @@ class GuardTests(unittest.TestCase):
             s.stop_log=Path(d)/"stop.jsonl"
             s.accept(time.time_ns(), [.01]*16, [0.]*16)
             with self.assertRaisesRegex(ValueError,"right: .*J4") as exc:
-                s.accept(time.time_ns(), [0.]*11+[.59]+[0.]*4, [0.]*16)
+                s.accept(time.time_ns(), [0.]*11+[.66]+[0.]*4, [0.]*16)
             for link in s.links.values(): self.assertEqual(link.send.call_count,1)
             s.stop(str(exc.exception)); s.stop("later")
             entries=[json.loads(line) for line in s.stop_log.read_text().splitlines()]
             self.assertEqual(len(entries),1)
             self.assertEqual((entries[0]["side"],entries[0]["phase"]),("pc","running"))
-            self.assertIn("0.5900",entries[0]["reason"])
+            self.assertIn("0.6600",entries[0]["reason"])
             self.assertEqual(len(entries[0]["recent_dispatched_targets"]),1)
             for link in s.links.values():
                 self.assertEqual(json.loads(link.send.call_args.args[0]),{"kind":"stop"})
@@ -225,7 +382,8 @@ class GuardTests(unittest.TestCase):
 
     def test_demo_pose_matches_both_halves_of_training_observation(self):
         cfg = openarm_driver.Config("openarm_pedestal")
-        self.assertEqual((DEMO.name,DEMO_FRAME),("ep12.npz",12))
+        expected = ("ep12.npz", 12) if "OPENARM_DP_RELEASE" not in os.environ else ("ep11.npz", 1)
+        self.assertEqual((DEMO.name, DEMO_FRAME), expected)
         with np.load(DEMO) as episode:
             row = episode["obs"][DEMO_FRAME]
         for i, side in enumerate(("left","right")):
@@ -269,11 +427,19 @@ class GuardTests(unittest.TestCase):
         start_events = []
         cfg = openarm_driver.Config("openarm_pedestal")
         preset=np.asarray(cfg.get_start_config()["moves"][-1]["position"][side+"_arm"])
+        wide_cnn = os.environ.get("OPENARM_DP_RELEASE") in ("official-cnn","merged-cnn","dec02-cnn","dec02-cnn-27")
+        if wide_cnn:
+            from pathlib import Path
+            import sys
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+            from four_camera.hand_start import positions
+            preset=np.array(positions()[side+"_arm"])
         demo=task_start_pose(side,cfg.get_joint_limits(side+"_arm"))
         prediction=demo+.01
-        if trial: prediction[4]=demo[4]+.4127
+        if trial: prediction[4]=demo[4]+(.5733 if wide_cnn else .4127)
         class Driver(openarm_driver.SingleArmDriver):
             def __init__(self, side, cfg):
+                self.config, self.arm_side = cfg, side
                 self.openarm=Mock(); self.joint_offsets=np.zeros(8)
                 self.openarm.enable_all.side_effect=lambda:(enabled.append(True),start_events.append("enable"))
                 self.openarm.refresh_all.side_effect=lambda:start_events.append("refresh")
@@ -281,8 +447,10 @@ class GuardTests(unittest.TestCase):
                 self.latest_state={"qpos":preset.copy()}
             def set_latest_state(self, **_): start_events.append("receive")
             def move_to_start_position(self):
+                move, = self.config.get_start_config()["moves"]
+                target = move["position"][self.arm_side]
                 for _ in range(12):
-                    self.send_position(preset)
+                    self.send_position(target)
                     time.sleep(.005)
                 return True
             def send_position(self,q):
@@ -298,7 +466,13 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(kw, {"pending":"baseline"})
                 start_events.append("verify")
                 raise transition.pop()
-            return {"q":(moved[-1] if moved and not stalled else preset).tolist(),"stamp":time.time_ns()}
+            observed = moved[-1] if moved and not stalled else preset
+            if stalled and moved and np.any(moved[-1] != preset):
+                # The fixed wide demo nearly coincides with the preset on J1-J7.
+                # Inject an actual wrist tracking fault rather than assuming the poses differ enough.
+                observed = observed.copy()
+                observed[6] = moved[-1][6] - .16
+            return {"q":observed.tolist(),"stamp":time.time_ns()}
         a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         with ExitStack() as stack, a:
             stack.enter_context(patch.object(openarm_driver,"SingleArmDriver",Driver))
